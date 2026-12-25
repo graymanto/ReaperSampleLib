@@ -1,0 +1,120 @@
+#pragma once
+#include "Core.h"
+#include "Theme.h"
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <functional>
+#include <map>
+
+namespace sl::ui {
+// ListBoxModel whose behaviour is supplied by the owner, to avoid one class per list.
+struct ListModel final : juce::ListBoxModel {
+    std::function<int()> rows;
+    std::function<void(juce::Graphics&, int, int, int, bool)> paint;
+    std::function<void(int, const juce::MouseEvent&)> clicked, doubleClicked;
+    std::function<void(int)> selected, returnKey;
+    std::function<juce::var(int)> drag;
+    int getNumRows() override { return rows ? rows() : 0; }
+    void paintListBoxItem(int row, juce::Graphics& g, int w, int h, bool on) override { if (paint) paint(g, row, w, h, on); }
+    void listBoxItemClicked(int row, const juce::MouseEvent& e) override { if (clicked) clicked(row, e); }
+    void listBoxItemDoubleClicked(int row, const juce::MouseEvent& e) override { if (doubleClicked) doubleClicked(row, e); }
+    void selectedRowsChanged(int row) override { if (selected) selected(row); }
+    void returnKeyPressed(int row) override { if (returnKey) returnKey(row); }
+    juce::var getDragSourceDescription(const juce::SparseSet<int>& rows) override {
+        return drag && rows.size() > 0 ? drag(rows[0]) : juce::var();
+    }
+};
+
+class Waveform final : public juce::Component, private juce::ChangeListener {
+public:
+    Waveform(juce::AudioFormatManager&, juce::AudioThumbnailCache&);
+    ~Waveform() override;
+    void setFile(const std::string& file, const juce::String& emptyMessage);
+    void setPosition(double seconds);
+    void setColour(juce::Colour c) { colour = c; repaint(); }
+    std::function<void()> onClick;
+    void paint(juce::Graphics&) override;
+    void mouseDown(const juce::MouseEvent&) override { if (onClick) onClick(); }
+private:
+    void changeListenerCallback(juce::ChangeBroadcaster*) override { repaint(); }
+    juce::AudioFormatManager& formats;
+    juce::AudioThumbnail thumbnail;
+    std::string file;
+    juce::String message;
+    juce::Colour colour = colour::accent;
+    double position = -1;
+};
+
+// Drum-pad style grid of MIDI notes. Notes are shown in sections; a single untitled
+// section is laid out to fill the area (4 columns, rows bottom-up like a pad controller).
+class PadGrid final : public juce::Component, public juce::DragAndDropTarget, public juce::FileDragAndDropTarget,
+                      private juce::ChangeListener {
+public:
+    struct Section { juce::String title; std::vector<int> notes; };
+    PadGrid(juce::AudioFormatManager&, juce::AudioThumbnailCache&);
+    void setSections(std::vector<Section>, bool fill);
+    int idealHeight(int width, int available) const;
+    int fillColumns() const { return columnsFor(getWidth(), getHeight()); }
+    void refresh();  // sample assignments or labels changed
+    std::function<const Sample*(int)> sampleAt;
+    std::function<bool(int)> lockedAt;
+    juce::String dragPrefix = "pad:", emptyText = "Drop a sample";
+    // A locked pad refuses samples dropped on it (it can still swap places with another pad).
+    bool lockRefusesDrop = false;
+    std::function<juce::String(int)> labelFor;
+    std::function<void(int)> onSelect, onActivate, onMenu;
+    std::function<void(int, const juce::String&)> onDrop;
+    int selected = -1;
+    void paint(juce::Graphics&) override;
+    void resized() override { layout(); }
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseDoubleClick(const juce::MouseEvent&) override;
+    bool isInterestedInDragSource(const SourceDetails&) override;
+    void itemDragMove(const SourceDetails&) override;
+    void itemDragExit(const SourceDetails&) override { setHover(-1);dragKind = {}; }
+    void itemDropped(const SourceDetails&) override;
+    bool isInterestedInFileDrag(const juce::StringArray&) override;
+    void fileDragMove(const juce::StringArray&, int x, int y) override { dragKind = "file";setHover(noteAt({x, y})); }
+    void fileDragExit(const juce::StringArray&) override { setHover(-1);dragKind = {}; }
+    void filesDropped(const juce::StringArray&, int x, int y) override;
+    juce::Rectangle<int> boundsOf(int note) const;
+private:
+    void changeListenerCallback(juce::ChangeBroadcaster*) override { repaint(); }
+    static int columnsFor(int width, int height) { return height < 260 && width >= 700 ? 8 : 4; }
+    void layout();
+    void setHover(int);
+    int noteAt(juce::Point<int>) const;
+    juce::AudioThumbnail* thumbnailFor(int note, const Sample&);
+    juce::AudioFormatManager& formats;
+    juce::AudioThumbnailCache& cache;
+    std::vector<Section> sections;
+    bool fill = true;
+    std::vector<std::pair<int, juce::Rectangle<int>>> cells;
+    std::vector<std::pair<juce::String, juce::Rectangle<int>>> headings;
+    std::map<int, std::pair<std::string, std::unique_ptr<juce::AudioThumbnail>>> thumbnails;
+    int hover = -1;
+    juce::String dragKind;  // what is being dragged over, for the drop label
+    bool dragStarted = false;
+};
+
+// Piano keyboard showing which notes an instrument mapping covers.
+class KeyMap final : public juce::Component {
+public:
+    struct Range { int low, high, root; juce::Colour colour; };
+    void setRanges(std::vector<Range>, const juce::String& emptyMessage);
+    // Outline the notes of the selected list row so rows and keys can be matched.
+    void setHighlight(int low, int high) { highlight = {low, high}; repaint(); }
+    void paint(juce::Graphics&) override;
+private:
+    std::vector<Range> ranges;
+    juce::String message;
+    std::pair<int, int> highlight{-1, -2};
+};
+
+// Sees keys before the component it listens to, e.g. arrows for a popup above a text field.
+struct KeyHook final : juce::KeyListener {
+    std::function<bool(const juce::KeyPress&)> handle;
+    bool keyPressed(const juce::KeyPress& k, juce::Component*) override { return handle && handle(k); }
+};
+}
