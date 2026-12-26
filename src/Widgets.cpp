@@ -174,7 +174,9 @@ void PadGrid::paint(juce::Graphics& g) {
             if (auto* t = thumbnailFor(note, *s); t && t->getTotalLength() > 0) {
                 auto wave = inner.removeFromBottom(std::min(30, inner.getHeight()));
                 g.setColour(c.withAlpha(.85f));
-                t->drawChannel(g, wave, 0, t->getTotalLength(), 0, 1.f);
+                // A slice shows only its part of the loop.
+                const double from = s->sliceStart.value_or(0.0), to = s->sliceEnd.value_or(t->getTotalLength());
+                t->drawChannel(g, wave, from, std::max(from + .001, to), 0, 1.f);
             }
         if (target && dragKind.isNotEmpty()) {
             // Say what letting go here will do, so nothing is replaced by surprise.
@@ -239,6 +241,399 @@ void PadGrid::filesDropped(const juce::StringArray& files, int x, int y) {
     if (lockRefusesDrop && lockedAt && lockedAt(n) && sampleAt && sampleAt(n)) return;
     onDrop(n, files[0]);
 }
+
+SliceView::SliceView(juce::AudioFormatManager& f, juce::AudioThumbnailCache&) : formats(f) {}
+void SliceView::setFile(const std::string& f, double length, const juce::String& emptyMessage) {
+    message = emptyMessage;
+    if (f != file) {
+        file = f;position = -1;selected = -1;samples.clear();
+        // Loops are short: read the whole file once (up to two minutes) so any zoom draws real samples.
+        if (!file.empty())
+            if (std::unique_ptr<juce::AudioFormatReader> reader{formats.createReaderFor(juce::File(text(file)))}) {
+                rate = reader->sampleRate > 0 ? reader->sampleRate : 44100;
+                const int count = (int)std::min<juce::int64>(reader->lengthInSamples, (juce::int64)(rate * 120));
+                const int channels = (int)std::max(1u, reader->numChannels);
+                juce::AudioBuffer<float> buffer(channels, count);
+                reader->read(&buffer, 0, count, 0, true, true);
+                samples.assign((size_t)count, 0.f);
+                for (int c = 0; c < channels; ++c) {
+                    const float* x = buffer.getReadPointer(c);
+                    for (int i = 0; i < count; ++i) samples[(size_t)i] += x[i] / (float)channels;
+                }
+            }
+        duration = length;from = 0;span = length;columns.clear();
+    } else if (std::abs(length - duration) > 1e-6) {
+        const bool all = span <= 0 || span >= duration - 1e-9;
+        duration = length;
+        if (all) setView(0, length);
+        else setView(from, span);
+    }
+    repaint();
+}
+void SliceView::setParts(std::vector<Part> p) {
+    parts = std::move(p);
+    if (selected >= (int)parts.size()) selected = parts.empty() ? -1 : (int)parts.size() - 1;
+    dragging = -1;
+    repaint();
+}
+void SliceView::setPosition(double s) {
+    if (std::abs(s - position) < 1e-4) return;
+    position = s;
+    // Follow the playhead when zoomed in, a page at a time.
+    if (s >= 0 && zoomed() && (s > from + span || s < from)) setView(s - span * .05, span);
+    repaint();
+}
+juce::Rectangle<float> SliceView::waveArea() const { return getLocalBounds().toFloat().reduced(8.f, 0).withTrimmedTop(26.f).withTrimmedBottom(32.f); }
+juce::Rectangle<float> SliceView::scrollArea() const {
+    auto w = waveArea();
+    return {w.getX(), (float)getHeight() - 9.f, w.getWidth(), 6.f};
+}
+float SliceView::xOf(double t) const {
+    auto a = waveArea();
+    return a.getX() + a.getWidth() * (float)(span > 0 ? (t - from) / span : 0.0);
+}
+double SliceView::timeAt(float x) const {
+    auto a = waveArea();
+    return std::clamp(from + span * (double)(x - a.getX()) / std::max(1.f, a.getWidth()), 0.0, duration);
+}
+void SliceView::setView(double start, double length) {
+    if (duration <= 0) return;
+    span = std::clamp(length, std::min(duration, .01), duration);
+    from = std::clamp(start, 0.0, duration - span);
+    columns.clear();repaint();
+}
+void SliceView::zoom(double factor, double around) {
+    if (duration <= 0 || factor <= 0) return;
+    if (around < 0) around = from + span / 2;
+    const double rel = span > 0 ? (around - from) / span : .5, next = std::clamp(span / factor, std::min(duration, .01), duration);
+    setView(around - rel * next, next);
+}
+void SliceView::showAll() { setView(0, duration); }
+void SliceView::reveal(int index) {
+    if (index < 0 || index >= (int)parts.size() || duration <= 0) return;
+    const auto& p = parts[(size_t)index];
+    const double length = p.end - p.start;
+    if (length > span * .9) setView(p.start - length * .1, length * 1.25);
+    else if (p.start < from || p.end > from + span) setView(p.start - (span - length) / 2, span);
+}
+void SliceView::zoomTo(int index) {
+    if (index < 0 || index >= (int)parts.size()) return;
+    const auto& p = parts[(size_t)index];
+    const double length = p.end - p.start;
+    setView(p.start - length * .15, length * 1.3);
+}
+int SliceView::cutNear(float x) const {
+    for (int i = 1; i < (int)parts.size(); ++i)
+        if (std::abs(xOf(parts[(size_t)i].start) - x) <= 4.f) return i;
+    return -1;
+}
+int SliceView::partAt(float x) const {
+    const double t = timeAt(x);
+    for (int i = 0; i < (int)parts.size(); ++i)
+        if (t >= parts[(size_t)i].start && t < parts[(size_t)i].end) return i;
+    return parts.empty() ? -1 : (int)parts.size() - 1;
+}
+std::vector<double> SliceView::cuts() const {
+    std::vector<double> out;
+    for (auto& p : parts) out.push_back(p.start);
+    return out;
+}
+float SliceView::gainAt(const Part& p, double t) const {
+    const double stop = stopOf(p);
+    if (t < p.start || t >= stop) return 1.f;
+    double gain = p.attack > 0 ? std::min(1.0, (t - p.start) / p.attack) : 1.0;
+    if (p.fade > 0) gain = std::min(gain, (stop - t) / p.fade);
+    return (float)std::clamp(gain, 0.0, 1.0);
+}
+juce::Point<float> SliceView::gripPoint(Grip which) const {
+    if (selected < 0 || selected >= (int)parts.size()) return {};
+    const auto& p = parts[(size_t)selected];
+    const auto wave = waveArea();
+    const float x0 = xOf(p.start), xs = xOf(stopOf(p));
+    // Short fades still get handles a few pixels in from the slice's edges, to grab.
+    switch (which) {
+        case Grip::attack: return {std::max(xOf(p.start + p.attack), x0 + 6.f), wave.getY() + 6.f};
+        case Grip::fade: return {std::min(xOf(stopOf(p) - p.fade), xs - 15.f), wave.getY() + 6.f};
+        case Grip::stop: return {xs - 4.5f, wave.getCentreY()};
+        default: return {};
+    }
+}
+SliceView::Grip SliceView::gripAt(juce::Point<float> at) const {
+    if (selected < 0 || selected >= (int)parts.size() || duration <= 0) return Grip::none;
+    const auto stop = gripPoint(Grip::stop);
+    if (juce::Rectangle<float>(stop.x - 5.f, stop.y - 14.f, 10.f, 28.f).contains(at)) return Grip::stop;
+    if (!fadesShown()) return Grip::none;
+    if (gripPoint(Grip::fade).getDistanceFrom(at) <= 7.f) return Grip::fade;
+    if (gripPoint(Grip::attack).getDistanceFrom(at) <= 7.f) return Grip::attack;
+    return Grip::none;
+}
+void SliceView::paint(juce::Graphics& g) {
+    auto r = getLocalBounds().toFloat();
+    g.setColour(well);g.fillRoundedRectangle(r, 10.f);
+    const auto wave = waveArea();
+    if (file.empty() || samples.empty() || duration <= 0 || span <= 0) {
+        g.setColour(faint);g.setFont(font(12.5f));
+        g.drawText(file.empty() ? message : juce::String("Could not read this loop's audio"), getLocalBounds(), juce::Justification::centred);
+        return;
+    }
+    const int width = std::max(1, (int)wave.getWidth());
+    const double perPixel = span * rate / width;
+    // Min and max of the samples under each pixel, kept until the view changes.
+    if ((int)columns.size() != width && perPixel >= 1.0) {
+        columns.assign((size_t)width, {0.f, 0.f});
+        for (int c = 0; c < width; ++c) {
+            const auto a = (size_t)std::clamp((juce::int64)((from + span * c / width) * rate), (juce::int64)0, (juce::int64)samples.size() - 1);
+            const auto b = (size_t)std::clamp((juce::int64)((from + span * (c + 1) / width) * rate), (juce::int64)a + 1, (juce::int64)samples.size());
+            auto [lo, hi] = std::minmax_element(samples.begin() + (long)a, samples.begin() + (long)b);
+            columns[(size_t)c] = {*lo, *hi};
+        }
+    }
+    auto alphaOf = [&](int i) {
+        const auto& p = parts[(size_t)i];
+        return i == selected || p.onPad ? .92f : p.focus ? .75f : p.silent ? .16f : .38f;
+    };
+    {
+        juce::Graphics::ScopedSaveState save(g);
+        g.reduceClipRegion(wave.withTop(r.getY()).withBottom(r.getBottom()).toNearestInt());
+        // The selected slice's band, then the waveform in each slice's colour.
+        if (selected >= 0 && selected < (int)parts.size()) {
+            const auto& p = parts[(size_t)selected];
+            g.setColour(p.colour.withAlpha(.13f));
+            g.fillRect(juce::Rectangle<float>(xOf(p.start), r.getY() + 2.f, std::max(1.f, xOf(p.end) - xOf(p.start)), wave.getBottom() + 22.f - r.getY()));
+        }
+        const float mid = wave.getCentreY(), half = wave.getHeight() / 2.f * .95f;
+        auto partOf = [&, k = 0](double t) mutable {
+            while (k + 1 < (int)parts.size() && t >= parts[(size_t)k + 1].start) ++k;
+            while (k > 0 && t < parts[(size_t)k].start) --k;
+            return parts.empty() ? -1 : k;
+        };
+        if (perPixel >= 1.0) {
+            // Drawn through each slice's envelope; what it stops short of, faintly.
+            for (int c = 0; c < width; ++c) {
+                const double t = from + span * (c + .5) / width;
+                const int i = partOf(t);
+                float gain = 1.f, alpha = .6f;
+                if (i >= 0) {
+                    const auto& p = parts[(size_t)i];
+                    gain = gainAt(p, t);alpha = alphaOf(i) * (t >= stopOf(p) ? .3f : 1.f);
+                }
+                g.setColour(i < 0 ? faint.withAlpha(alpha) : parts[(size_t)i].colour.withAlpha(alpha));
+                const auto [lo, hi] = columns[(size_t)c];
+                g.fillRect(wave.getX() + (float)c, mid - hi * gain * half, 1.f, std::max(1.f, (hi - lo) * gain * half));
+            }
+        } else {
+            // Zoomed past one sample a pixel: draw the samples themselves, joined, as a dot each.
+            const auto first = (juce::int64)std::floor(from * rate), last = (juce::int64)std::ceil((from + span) * rate);
+            for (auto k = std::max<juce::int64>(0, first); k < std::min<juce::int64>((juce::int64)samples.size() - 1, last + 1); ++k) {
+                const double t = (double)k / rate, t2 = (double)(k + 1) / rate;
+                const int i = partOf(t);
+                float g1 = 1.f, g2 = 1.f, alpha = 1.f;
+                if (i >= 0) {
+                    const auto& p = parts[(size_t)i];
+                    g1 = gainAt(p, t);g2 = gainAt(p, t2);alpha = alphaOf(i) * (t >= stopOf(p) ? .3f : 1.f);
+                }
+                g.setColour(i < 0 ? faint : parts[(size_t)i].colour.withAlpha(alpha));
+                const float x1 = xOf(t), x2 = xOf(t2);
+                const float y1 = mid - samples[(size_t)k] * g1 * half, y2 = mid - samples[(size_t)k + 1] * g2 * half;
+                g.drawLine(x1, y1, x2, y2, 1.2f);
+                if (x2 - x1 > 6.f) g.fillEllipse(x1 - 1.5f, y1 - 1.5f, 3.f, 3.f);
+            }
+        }
+        g.setColour(ink.withAlpha(.08f));g.fillRect(wave.getX(), mid, wave.getWidth(), 1.f);
+        g.setFont(font(10.5f, true));
+        for (int i = 0; i < (int)parts.size(); ++i) {
+            const auto& p = parts[(size_t)i];
+            const float x = xOf(i == dragging ? dragTime : p.start), w = xOf(p.end) - xOf(p.start);
+            if (xOf(p.end) < wave.getX() || x > wave.getRight()) continue;
+            if (i > 0) {
+                const bool held = i == dragging;
+                g.setColour(held ? (dragOut ? error : accent) : ink.withAlpha(.35f));
+                g.fillRect(juce::Rectangle<float>(x - (held ? 1.f : .5f), r.getY() + 4.f, held ? 2.f : 1.f, r.getHeight() - 14.f));
+                juce::Path handle;
+                handle.addTriangle(x - 4.f, r.getY() + 4.f, x + 4.f, r.getY() + 4.f, x, r.getY() + 10.f);
+                g.fillPath(handle);
+            }
+            // Labels stay in view while their slice is: from the left edge when it starts off screen.
+            const float left = std::max(x, wave.getX()), room = std::min(x + w, wave.getRight()) - left;
+            auto fits = [&](const juce::String& t) { return juce::GlyphArrangement::getStringWidth(g.getCurrentFont(), t) <= room - 7.f; };
+            const auto number = p.label.upToFirstOccurrenceOf(" ", false, false);
+            const auto top = fits(p.label) ? p.label : fits(number) ? number : juce::String();
+            g.setColour(i == selected ? ink : p.colour.withAlpha(p.silent ? .5f : .9f));
+            g.drawText(top, juce::Rectangle<float>(left + 4.f, r.getY() + 6.f, room - 6.f, 16.f).toNearestInt(), juce::Justification::centredLeft, false);
+            // Underneath: a filled tag on the slice each pad plays, what the others play, a bar under the picked pad's slices.
+            const float base = wave.getBottom() + 3.f;
+            if (p.focus) {g.setColour(p.colour);g.fillRect(left + 1.f, wave.getBottom() - 2.f, std::max(1.f, room - 2.f), 2.f);}
+            if (p.onPad) {
+                const auto number2 = p.pad.upToFirstOccurrenceOf(" ", false, false);
+                const auto tag = fits(p.pad + "  ") ? p.pad : fits(number2 + "  ") ? number2 : juce::String();
+                if (tag.isNotEmpty()) {
+                    const float tw = juce::GlyphArrangement::getStringWidth(g.getCurrentFont(), tag) + 10.f;
+                    g.setColour(p.colour);g.fillRoundedRectangle(left + 3.f, base, tw, 17.f, 4.f);
+                    g.setColour(bg);g.drawText(tag, juce::Rectangle<float>(left + 3.f, base, tw, 17.f).toNearestInt(), juce::Justification::centred, false);
+                } else {
+                    g.setColour(p.colour);g.fillRoundedRectangle(left + 2.f, base + 6.f, std::max(2.f, room - 4.f), 5.f, 2.f);
+                }
+            } else if (p.pad.isNotEmpty() && fits(p.pad)) {
+                g.setColour(p.colour.withAlpha(p.focus ? .95f : .6f));
+                g.drawText(p.pad, juce::Rectangle<float>(left + 4.f, base, room - 6.f, 17.f).toNearestInt(), juce::Justification::centredLeft, false);
+            }
+        }
+        // Where shortened slices stop: a dashed line.
+        for (auto& p : parts)
+            if (stopOf(p) < p.end - 1e-6) {
+                const float x = xOf(stopOf(p));
+                g.setColour(p.colour.withAlpha(.8f));
+                for (float y = wave.getY(); y < wave.getBottom(); y += 6.f) g.fillRect(x - .5f, y, 1.f, std::min(3.f, wave.getBottom() - y));
+            }
+        // The selected slice's envelope, with its handles.
+        if (selected >= 0 && selected < (int)parts.size() && dragging < 0) {
+            const auto& p = parts[(size_t)selected];
+            const double stop = stopOf(p);
+            const float top = wave.getY() + 6.f, bottom = wave.getBottom() - 2.f;
+            juce::Path env;
+            env.startNewSubPath(xOf(p.start), bottom);
+            env.lineTo(xOf(p.start + p.attack), top);
+            env.lineTo(xOf(stop - p.fade), top);
+            env.lineTo(xOf(stop), bottom);
+            g.setColour(ink.withAlpha(.5f));g.strokePath(env, juce::PathStrokeType(1.f));
+            for (auto which : {Grip::attack, Grip::fade}) {
+                if (!fadesShown()) break;
+                const auto c = gripPoint(which);
+                g.setColour(which == grip ? accent : ink);g.fillEllipse(c.x - 4.5f, c.y - 4.5f, 9.f, 9.f);
+                g.setColour(well);g.drawEllipse(c.x - 4.5f, c.y - 4.5f, 9.f, 9.f, 1.5f);
+            }
+            const auto c = gripPoint(Grip::stop);
+            const auto tab = juce::Rectangle<float>(c.x - 4.5f, c.y - 13.f, 9.f, 26.f);
+            g.setColour(grip == Grip::stop ? accent : ink);g.fillRoundedRectangle(tab, 3.f);
+            g.setColour(well);
+            for (float y : {-4.f, 0.f, 4.f}) g.fillRect(tab.getX() + 2.5f, c.y + y - .5f, 4.f, 1.f);
+        }
+        if (position >= 0) {
+            g.setColour(ink);g.fillRect(juce::Rectangle<float>(xOf(position) - .75f, wave.getY(), 1.5f, wave.getHeight()));
+        }
+    }
+    if (zoomed()) {
+        const auto bar = scrollArea();
+        g.setColour(ink.withAlpha(.07f));g.fillRoundedRectangle(bar, 3.f);
+        const float x = bar.getX() + bar.getWidth() * (float)(from / duration), w = std::max(18.f, bar.getWidth() * (float)(span / duration));
+        g.setColour(ink.withAlpha(scrollGrab >= 0 ? .45f : .28f));g.fillRoundedRectangle(x, bar.getY(), std::min(w, bar.getRight() - x), bar.getHeight(), 3.f);
+    }
+    if (busy) {g.setColour(bg.withAlpha(.35f));g.fillRoundedRectangle(r, 10.f);}
+    if (dragOut) {
+        g.setColour(error);g.setFont(font(11.5f, true));
+        g.drawText("Release to remove this cut", getLocalBounds().removeFromBottom(22), juce::Justification::centred);
+    }
+}
+void SliceView::mouseMove(const juce::MouseEvent& e) {
+    setMouseCursor(gripAt(e.position) != Grip::none || cutNear(e.position.x) > 0 ? juce::MouseCursor::LeftRightResizeCursor
+                                                                                : juce::MouseCursor::PointingHandCursor);
+}
+void SliceView::mouseDown(const juce::MouseEvent& e) {
+    if (parts.empty()) return;
+    if (zoomed() && scrollArea().expanded(0, 4).contains(e.position)) {
+        const auto bar = scrollArea();
+        const double t = duration * (e.position.x - bar.getX()) / std::max(1.f, bar.getWidth());
+        // Grab the thumb where it was clicked; a click beside it centres the view there.
+        scrollGrab = t >= from && t <= from + span ? t - from : span / 2;
+        setView(t - scrollGrab, span);
+        return;
+    }
+    if (e.mods.isPopupMenu()) {
+        selected = partAt(e.position.x);repaint();
+        if (onMenu) onMenu(selected);
+        return;
+    }
+    // The selected slice's envelope handles come before the cut lines they may sit on.
+    if (auto which = gripAt(e.position); which != Grip::none) {
+        const auto& p = parts[(size_t)selected];
+        const double at = which == Grip::attack ? p.start + p.attack : which == Grip::fade ? stopOf(p) - p.fade : stopOf(p);
+        grip = which;gripOffset = xOf(at) - e.position.x;
+        repaint();
+        return;
+    }
+    const int cut = cutNear(e.position.x);
+    if (cut > 0 && e.mods.isAltDown()) {
+        auto c = cuts();c.erase(c.begin() + cut);
+        if (onCutsChanged) onCutsChanged(c);
+        return;
+    }
+    if (cut > 0) {dragging = cut;dragTime = parts[(size_t)cut].start;dragOut = false;return;}
+    selected = partAt(e.position.x);repaint();
+    if (onSelect) onSelect(selected);
+}
+void SliceView::mouseDrag(const juce::MouseEvent& e) {
+    if (scrollGrab >= 0) {
+        const auto bar = scrollArea();
+        setView(duration * (e.position.x - bar.getX()) / std::max(1.f, bar.getWidth()) - scrollGrab, span);
+        return;
+    }
+    if (grip != Grip::none) {
+        auto& p = parts[(size_t)selected];
+        const double t = timeAt(e.position.x + gripOffset), stop = stopOf(p);
+        if (grip == Grip::attack) p.attack = std::clamp(t - p.start, 0.0, std::max(0.0, stop - p.start - p.fade));
+        else if (grip == Grip::fade) p.fade = std::clamp(stop - t, 0.0, std::max(0.0, stop - p.start - p.attack));
+        else {
+            // Stopping earlier shortens the fades first, the fade out before the fade in.
+            p.stop = std::clamp(t, std::min(p.end, p.start + .01), p.end);
+            const double length = p.stop - p.start;
+            p.attack = std::min(p.attack, length);
+            p.fade = std::min(p.fade, length - p.attack);
+        }
+        repaint();
+        return;
+    }
+    if (dragging <= 0) return;
+    // Between its neighbours, leaving each at least 10 ms.
+    const double low = parts[(size_t)dragging - 1].start + .01, high = parts[(size_t)dragging].end - .01;
+    dragTime = std::clamp(timeAt(e.position.x), low, std::max(low, high));
+    dragOut = e.position.y < -24.f || e.position.y > getHeight() + 24.f;
+    repaint();
+}
+void SliceView::mouseUp(const juce::MouseEvent&) {
+    if (scrollGrab >= 0) {scrollGrab = -1;repaint();return;}
+    if (grip != Grip::none) {
+        grip = Grip::none;repaint();
+        const auto& p = parts[(size_t)selected];
+        if (onShape) onShape(selected, stopOf(p), p.attack, p.fade);
+        return;
+    }
+    if (dragging <= 0) return;
+    auto c = cuts();
+    if (dragOut) c.erase(c.begin() + dragging);
+    else c[(size_t)dragging] = dragTime;
+    const bool changed = dragOut || std::abs(dragTime - parts[(size_t)dragging].start) > 1e-4;
+    dragging = -1;dragOut = false;repaint();
+    if (changed && onCutsChanged) onCutsChanged(c);
+}
+void SliceView::mouseDoubleClick(const juce::MouseEvent& e) {
+    // On a handle: back to how SampleLib cut it.
+    if (auto which = gripAt(e.position); which != Grip::none) {
+        const auto& p = parts[(size_t)selected];
+        if (onShape)
+            onShape(selected, which == Grip::stop ? p.end : stopOf(p), which == Grip::attack ? sliceAttack : p.attack,
+                    which == Grip::fade ? sliceFade : p.fade);
+        return;
+    }
+    if (parts.empty() || cutNear(e.position.x) > 0 || !waveArea().withTop(0).contains(e.position) || e.mods.isPopupMenu()) return;
+    const double t = timeAt(e.position.x);
+    auto c = cuts();
+    for (double existing : c) if (std::abs(existing - t) < .01) return;
+    c.push_back(t);
+    std::sort(c.begin(), c.end());
+    if (onCutsChanged) onCutsChanged(c);
+}
+// As in REAPER's arrange view: the wheel zooms around the pointer; sideways (or with Shift) scrolls.
+void SliceView::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) {
+    if (duration <= 0) return;
+    const bool sideways = std::abs(w.deltaX) > std::abs(w.deltaY) || e.mods.isShiftDown();
+    if (sideways) {
+        const float d = std::abs(w.deltaX) > std::abs(w.deltaY) ? w.deltaX : w.deltaY;
+        setView(from - d * span * .8, span);
+    } else {
+        zoom(std::exp(w.deltaY * 1.6), timeAt(e.position.x));
+    }
+}
+void SliceView::mouseMagnify(const juce::MouseEvent& e, float scale) { zoom(scale, timeAt(e.position.x)); }
 
 void KeyMap::setRanges(std::vector<Range> r, const juce::String& emptyMessage) {
     ranges = std::move(r);message = emptyMessage;repaint();

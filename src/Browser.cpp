@@ -104,17 +104,6 @@ const juce::StringArray& keyNames() {
     }();
     return names;
 }
-struct GmSection { const char* title; std::vector<int> notes; };
-const std::vector<GmSection>& gmSections() {
-    static const std::vector<GmSection> s{
-        {"Kicks & snares", {35, 36, 37, 38, 39, 40}},
-        {"Hi-hats", {42, 44, 46}},
-        {"Toms", {41, 43, 45, 47, 48, 50}},
-        {"Cymbals", {49, 51, 52, 53, 55, 57, 59}},
-        {"Percussion", {54, 56, 58, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81}},
-    };
-    return s;
-}
 
 class SettingsPanel final : public juce::Component {
 public:
@@ -160,13 +149,15 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
     config.home = host.setting("home");
 
     // Header
-    for (auto* tab : {&browseTab, &instrumentsTab, &kitsTab, &jamTab}) {
+    for (auto* tab : {&browseTab, &instrumentsTab, &kitsTab, &jamTab, &sliceTab}) {
         setStyle(*tab, "tab");tab->setRadioGroupId(1);addAndMakeVisible(*tab);
     }
     browseTab.onClick = [this] { changePage(Page::browse); };
     instrumentsTab.onClick = [this] { changePage(Page::instruments); };
     kitsTab.onClick = [this] { changePage(Page::kits); };
     jamTab.onClick = [this] { changePage(Page::jam); };
+    sliceTab.onClick = [this] { changePage(Page::slice); };
+    sliceTab.setTooltip("Cut a loop into a kit, with its rhythm as MIDI (\xe2\x8c\x98" "5)"_u);
     browseTab.setTooltip("Browse samples (⌘1)"_u);instrumentsTab.setTooltip("Sampler patches and multisampled instruments (⌘2)"_u);
     kitsTab.setTooltip("Kit pads (⌘3)"_u);jamTab.setTooltip("Loops that fit together, on pads (⌘4)"_u);
     for (auto* b : {&dockButton, &settingsButton}) addAndMakeVisible(*b);
@@ -180,6 +171,8 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
     query.setTextToShowWhenEmpty("Search samples  \xe2\x80\x94  kick, bass loop, bpm:120..128, key:\"A minor\""_u, faint);
     query.setText(searchWords(text(host.setting("query"))), false);
     query.onTextChange = [this] {
+        // Typing leaves "find similar" for an ordinary search.
+        if (similarTo && page == Page::browse) {similarTo.reset();similarity.clear();resized();}
         searchAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(280);
         updateTagPopup();
     };
@@ -255,6 +248,13 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
     soundChip.onClick = [this] { showSoundMenu(); };
     soundChip.setButtonText((soundFilter.empty() ? juce::String("Any sound") : soundLabel(soundFilter)) + "  \xe2\x96\xbe"_u);
     soundChip.setToggleState(!soundFilter.empty(), juce::dontSendNotification);
+    for (auto* c : {&savedChip, &similarChip}) {setStyle(*c, "chip");addChildComponent(*c);}
+    savedChip.setButtonText("Saved  \xe2\x96\xbe"_u);
+    savedChip.setTooltip("Favourites and saved searches");
+    savedChip.onClick = [this] { showSavedMenu(); };
+    similarChip.setToggleState(true, juce::dontSendNotification);
+    similarChip.setTooltip("Showing the closest sounds first; click to go back to your search");
+    similarChip.onClick = [this] { clearSimilar(); };
 
     // Browse table
     addAndMakeVisible(table);
@@ -297,6 +297,11 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
     volume.setTooltip("Preview level");
     volume.onValueChange = [this] { host.setPreviewVolume(volume.getValue()); };
     volume.onDragEnd = [this] { host.setting("volume", ss(juce::String(volume.getValue(), 2))); };
+    for (auto* b : {&similarButton, &sliceButton}) addAndMakeVisible(*b);
+    similarButton.setTooltip("Sounds like this one, closest first (S)");
+    similarButton.onClick = [this] { if (auto s = selection()) findSimilar(*s); };
+    sliceButton.setTooltip("Cut this loop into a kit on the Slice page");
+    sliceButton.onClick = [this] { if (auto s = selection()) sliceLoop(*s); };
     addPadButton.setButtonText("Add to pad  \xe2\x96\xbe"_u);
     addPadButton.setTooltip("Put on a kit or jam pad; the menu shows what each pad holds (P)");
     addPadButton.onClick = [this] { if (auto s = selection(); s && !s->file.empty()) showPadMenu(*s, &addPadButton); };
@@ -641,6 +646,7 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
         juce::PopupMenu menu;
         menu.addItem(1, "Preview", jam[(size_t)i].has_value());
         menu.addItem(2, "Reroll", !jamPool.roles.empty() && !jamLocked[(size_t)i]);
+        menu.addItem(5, "Similar loop (S)", padSimilarAllowed(jam[(size_t)i]) && !jamLocked[(size_t)i]);
         menu.addItem(3, jamLocked[(size_t)i] ? "Unlock" : "Lock", jam[(size_t)i].has_value());
         menu.addItem(4, "Clear", jam[(size_t)i].has_value());
         menu.showMenuAsync(juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<Browser>(this), i](int choice) {
@@ -648,6 +654,7 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
             if (choice == 1) safe->audition(safe->jam[(size_t)i]);
             if (choice == 2) safe->rerollSlot(i);
             if (choice == 3) {safe->jamLocked[(size_t)i] = !safe->jamLocked[(size_t)i];safe->updateJam();}
+            if (choice == 5) safe->similarForPad(true, i);
             if (choice == 4) {safe->jam[(size_t)i].reset();safe->jamLocked[(size_t)i] = false;safe->updateJam();}
         });
     };
@@ -657,7 +664,60 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
         jamGrid.setSections({{"", notes}}, true);
     }
 
+    // Slice
+    slicer = std::make_unique<SlicePage>(host, formats, thumbnailCache);
+    addChildComponent(*slicer);
+    slicer->onRequest = [this](std::vector<std::string> args) { schedule(Task::slice, std::move(args)); };
+    slicer->onAudition = [this](const Sample& slice) { audition(slice); };
+    slicer->onTone = [this](const std::string& file) {
+        std::string error;
+        if (!host.preview(file, volume.getValue(), false, error)) {setStatus(text(error), true);return;}
+        playingFile = file;
+    };
+    slicer->onCreate = [this](const Plan& plan, bool tracks) {
+        std::string error;stopPreview();
+        const bool ok = tracks ? host.createKitTracks(plan, error) : host.createInstrument(plan, error);
+        if (ok) setStatus("Created \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d ("_u + juce::String((int)plan.regions.size()) + " pads"
+                          + (plan.pattern.empty() ? juce::String(")") : ", " + juce::String((int)plan.pattern.size()) + "-note pattern at the edit cursor)"));
+        else setStatus(text(error), true);
+    };
+    slicer->onLoadPads = [this](std::vector<std::pair<int, Sample>> loaded, const std::string& name) {
+        for (auto& p : pads) p.reset();
+        padLocked = {};padRole = {};unassigned.clear();kitPool = {};kitCursor.clear();
+        for (auto& [note, sample] : loaded) pads[(size_t)note] = sample;
+        kitName.setText(text(name), true);
+        selectedPad = loaded.empty() ? 36 : loaded.front().first;
+        bankStart = std::clamp(36 + (int)std::floor((selectedPad - 36) / 16.0) * 16, 0, 112);
+        changePage(Page::kits);
+        setStatus("Loaded " + juce::String((int)loaded.size()) + " slices onto the pads");
+    };
+    slicer->onStatus = [this](const juce::String& message, bool isError) { setStatus(message, isError); };
+    addChildComponent(sliceList);
+    sliceList.setModel(&sliceListModel);
+    sliceList.setRowHeight(30);
+    sliceListModel.rows = [this] { return (int)samples.size(); };
+    sliceListModel.selected = [this](int row) {
+        if (row >= 0 && row < (int)samples.size() && !samples[(size_t)row].file.empty()) {
+            stopPreview();
+            slicer->setLoop(samples[(size_t)row]);
+            sliceList.repaint();
+        }
+    };
+    sliceListModel.paint = [this](juce::Graphics& g, int row, int w, int h, bool on) {
+        if (row < 0 || row >= (int)samples.size()) return;
+        const auto& s = samples[(size_t)row];
+        const bool current = slicer->loop() && slicer->loop()->id == s.id;
+        if (on || current) g.fillAll(accent.withAlpha(.13f));
+        g.setColour(hairline);g.fillRect(0, h - 1, w, 1);
+        dot(g, 14.f, h / 2.f, soundColour(s.instrument));
+        g.setFont(font(11.f));g.setColour(faint);
+        g.drawText(bpmLabel(s.bpm), w - 52, 0, 44, h, juce::Justification::centredRight, true);
+        g.setFont(font(12.5f));g.setColour(s.file.empty() ? faint : ink.withAlpha(.9f));
+        g.drawText(text(s.name), 28, 0, w - 28 - 58, h, juce::Justification::centredLeft, true);
+    };
+
     worker = std::thread([this] { workerLoop(); });
+    schedule(Task::saved, {"saved", "list"});
     setSize(1120, 720);
     updatePads();
     changePage(Page::browse);
@@ -667,6 +727,7 @@ Browser::~Browser() {
     stopTimer();
     jamGrid.sampleAt = nullptr;padGrid.sampleAt = nullptr;
     table.setModel(nullptr);candidateList.setModel(nullptr);regionList.setModel(nullptr);kitSampleList.setModel(nullptr);jamList.setModel(nullptr);
+    sliceList.setModel(nullptr);
     host.stop();
     {
         std::lock_guard lock(mutex);
@@ -712,14 +773,21 @@ void Browser::workerLoop() {
         Reply result;
         result.work = work;
         try {
-            const bool slow = work.task == Task::build || work.task == Task::loadKit || work.task == Task::mapping || work.task == Task::kitFolders;
-            auto proc = runProcess(command(work.cfg, work.args), cancel, slow ? std::chrono::seconds(60) : std::chrono::seconds(30));
+            const bool slow = work.task == Task::build || work.task == Task::loadKit || work.task == Task::mapping || work.task == Task::kitFolders
+                              || work.task == Task::slice || work.task == Task::similar || work.task == Task::padSimilar;
+            auto proc = runProcess(command(work.cfg, work.args), cancel,
+                                   work.task == Task::analyze ? std::chrono::seconds(300) : slow ? std::chrono::seconds(60) : std::chrono::seconds(30));
             if (proc.exitCode != 0) throw std::runtime_error(proc.error.empty() ? "SampleLib returned an error" : proc.error);
             if (work.task == Task::search) result.samples = parseSamples(proc.output);
             else if (work.task == Task::discover || work.task == Task::kitFolders) result.candidates = parseCandidates(proc.output);
             else if (work.task == Task::kitRandom || work.task == Task::jam) result.pool = parsePool(proc.output);
             else if (work.task == Task::kitTree) result.folders = parseFolders(proc.output);
             else if (work.task == Task::facets) result.facets = parseFacets(proc.output);
+            else if (work.task == Task::slice) result.slicing = parseSlicing(proc.output);
+            else if (work.task == Task::similar || work.task == Task::padSimilar) result.similar = parseSimilar(proc.output);
+            else if (work.task == Task::analyze) result.analysis = parseAnalysis(proc.output);
+            else if (work.task == Task::saved) result.saved = parseSaved(proc.output);
+            else if (work.task == Task::favourite) result.one = parseSample(proc.output);
             else result.plan = parsePlan(proc.output, work.name, work.kit);
         } catch (const std::exception& e) {result.error = e.what();}
         std::lock_guard lock(mutex);
@@ -735,8 +803,10 @@ void Browser::timerCallback() {
     deliver();
     if (!playingFile.empty()) {
         const double position = host.previewPosition();
+        if (page == Page::slice) slicer->setPosition(position);
         if (position < 0) {
             playingFile.clear();
+            startTimerHz(30);
             playButton.setIcon(Icon::play);padPlay.setIcon(Icon::play);
             waveform.setPosition(-1);table.repaint();regionList.repaint();padGrid.repaint();jamGrid.repaint();
         } else waveform.setPosition(waveFile == playingFile ? position : -1);
@@ -762,6 +832,8 @@ void Browser::handle(Reply& r) {
         if (r.work.task == Task::kitFolders) {folderKitsKey.clear();return;}
         if (r.work.task == Task::facets) {facetsKey.clear();return;}
         if (r.work.task == Task::kitTree) foldersKey.clear();
+        if (r.work.task == Task::slice) {slicer->sliceFailed(message.upToFirstOccurrenceOf("\n", false, false));return;}
+        if (r.work.task == Task::analyze) analysisStarted = false;
         setStatus(message.upToFirstOccurrenceOf("\n", false, false), true);
         repaint();
         return;
@@ -772,6 +844,8 @@ void Browser::handle(Reply& r) {
         refreshJamRows();
         table.deselectAllRows();table.updateContent();table.getVerticalScrollBar().setCurrentRangeStart(0);
         kitSampleList.deselectAllRows();kitSampleList.updateContent();
+        sliceList.updateContent();sliceList.repaint();
+        similarity.clear();
         setStatus("Ready");updateSelection();repaint();
         break;
     case Task::discover:
@@ -825,6 +899,56 @@ void Browser::handle(Reply& r) {
         facets = std::move(r.facets);
         updateTagPopup();
         break;
+    case Task::slice:
+        slicer->setSlicing(std::move(*r.slicing));
+        break;
+    case Task::similar: {
+        if (!similarTo || r.similar.empty() || r.similar.front().id != similarTo->id) break;
+        auto& group = r.similar.front();
+        if (!group.error.empty()) {setStatus(text(group.error), true);break;}
+        samples.clear();similarity.clear();
+        for (auto& m : group.matches) {similarity[m.sample.id] = m.similarity;samples.push_back(std::move(m.sample));}
+        table.deselectAllRows();table.updateContent();table.getVerticalScrollBar().setCurrentRangeStart(0);
+        setStatus(samples.empty() ? "Nothing measured sounds like it yet" : "Closest first to " + text(similarTo->name));
+        updateSelection();repaint();
+        break;
+    }
+    case Task::padSimilar: {
+        const bool vary = r.work.candidate == "vary";
+        for (auto& group : r.similar) {
+            std::vector<Sample> list;
+            for (auto& m : group.matches) if (!m.sample.file.empty()) list.push_back(m.sample);
+            padMatches[group.id] = {list, 0};
+        }
+        applyPadMatch(r.work.candidate);
+        break;
+    }
+    case Task::analyze: {
+        auto& a = r.analysis;
+        analysisDone += a.analysed + a.failed;
+        if (a.remaining > 0) {
+            setStatus("Listening to your library for similar sounds\xe2\x80\xa6 "_u + juce::String(a.total - a.remaining - a.offline)
+                      + " of " + juce::String(a.total - a.offline));
+            schedule(Task::analyze, {"analyze", "--limit", "300"});
+            break;
+        }
+        // Done: show results that now include everything.
+        if (analysisDone > 0 && similarTo) {setStatus("Every sample is measured");findSimilar(*similarTo);}
+        break;
+    }
+    case Task::saved:
+        savedSearches = std::move(r.saved);
+        break;
+    case Task::favourite:
+        if (r.one) {
+            for (auto* list : {&samples, &unassigned})
+                for (auto& x : *list) if (x.id == r.one->id) x.favourite = r.one->favourite;
+            for (auto& p : pads) if (p && p->id == r.one->id) p->favourite = r.one->favourite;
+            setStatus(r.one->favourite ? "\xe2\x98\x85 Favourite: "_u + text(r.one->name) : "No longer a favourite: " + text(r.one->name));
+            facetsKey.clear();requestFacets();
+            table.repaint();repaint();
+        }
+        break;
     case Task::jam:
         if (r.pool.roles.empty()) {
             setStatus("No loops " + (jamSource ? "in " + text(jamSource->name) + " " : juce::String())
@@ -839,12 +963,17 @@ void Browser::handle(Reply& r) {
 }
 void Browser::searchNow(bool force) {
     searchAt = {};
+    if (page == Page::browse && similarTo) {
+        if (force) findSimilar(*similarTo);
+        return;
+    }
     host.setting("query", ss(query.getText()));
     const bool discover = page == Page::instruments;
     if (foldersShown()) requestFolders();
     auto text = ss(searchWords(query.getText()));
     std::vector<std::string> args{discover ? "discover" : "search", "--limit", "500"};
     if (localChip.getToggleState()) args.push_back("--local");
+    if (page == Page::slice) text += (text.empty() ? "" : " ") + std::string("type:loop");
     if (page == Page::jam) {
         // Exactly what is in the boxes; the key is applied to the results (it allows relative keys).
         text += (text.empty() ? "" : " ") + std::string("type:loop");
@@ -866,15 +995,191 @@ void Browser::searchNow(bool force) {
     schedule(discover ? Task::discover : Task::search, std::move(args));
 }
 
+// ----- Similar sounds, slices, favourites and saved searches -------------------------
+std::string Browser::effectiveQuery() const {
+    auto text = ss(searchWords(query.getText()));
+    if (!typeFilter.empty()) text += (text.empty() ? "" : " ") + std::string("type:") + typeFilter;
+    if (!soundFilter.empty()) text += (text.empty() ? "" : " ") + std::string("instrument:") + soundFilter;
+    return text;
+}
+void Browser::findSimilar(const Sample& s) {
+    if (s.id.empty() || s.id.find('#') != std::string::npos) {setStatus("Only catalogue samples can be compared", true);return;}
+    similarTo = s;
+    if (page != Page::browse) changePage(Page::browse);
+    // The chips narrow the results; the typed words are about the old search, so they are left out.
+    std::vector<std::string> args{"similar", "--to", s.id, "--limit", "100"};
+    if (localChip.getToggleState()) args.push_back("--local");
+    std::string chips;
+    if (!typeFilter.empty()) chips += "type:" + typeFilter;
+    if (!soundFilter.empty()) chips += (chips.empty() ? "" : " ") + std::string("instrument:") + soundFilter;
+    if (!chips.empty()) {args.push_back("--");args.push_back(chips);}
+    searchKey.clear();
+    schedule(Task::similar, std::move(args));
+    similarChip.setButtonText("Like " + text(s.name) + "  \xc3\x97"_u);
+    setStatus("Finding sounds like " + text(s.name) + "\xe2\x80\xa6"_u);
+    resized();
+    startAnalysis();
+}
+void Browser::clearSimilar() {
+    similarTo.reset();similarity.clear();
+    resized();
+    searchNow(true);
+}
+void Browser::startAnalysis() {
+    // Measure the rest of the library in the background, a batch at a time, the first time it is needed.
+    if (analysisStarted) return;
+    analysisStarted = true;
+    schedule(Task::analyze, {"analyze", "--limit", "300"});
+}
+bool Browser::padSimilarAllowed(const std::optional<Sample>& s) const {
+    return s && !s->id.empty() && s->id.find('#') == std::string::npos;
+}
+void Browser::similarForPad(bool jamPad, int index) {
+    const auto& s = jamPad ? jam[(size_t)index] : pads[(size_t)index];
+    if (!s) return;
+    if (!padSimilarAllowed(s)) {setStatus("Slices are not in the catalogue, so they have no similar sounds", true);return;}
+    if (jamPad ? jamLocked[(size_t)index] : padLocked[(size_t)index]) {setStatus("This pad is locked \xe2\x80\x94 unlock it (L) to swap its sound"_u, true);return;}
+    const auto target = (jamPad ? "jam:" : "kit:") + std::to_string(index);
+    if (padMatches.contains(s->id)) {applyPadMatch(target);return;}
+    schedule(Task::padSimilar, {"similar", "--to", s->id, "--local", "--limit", "24"}, "", target);
+    setStatus("Finding a sound like " + text(s->name) + "\xe2\x80\xa6"_u);
+    startAnalysis();
+}
+void Browser::varyKit() {
+    std::vector<int> notes;
+    std::vector<std::string> missing;
+    for (int n = 0; n < 128; ++n)
+        if (padSimilarAllowed(pads[(size_t)n]) && !padLocked[(size_t)n]) {
+            notes.push_back(n);
+            if (!padMatches.contains(pads[(size_t)n]->id)) missing.push_back(pads[(size_t)n]->id);
+        }
+    if (notes.empty()) {setStatus("No unlocked pads to vary", true);return;}
+    if (missing.empty()) {applyPadMatch("vary");return;}
+    juce::StringArray ids;
+    for (auto& id : missing) ids.add(text(id));
+    schedule(Task::padSimilar, {"similar", "--to", ss(ids.joinIntoString(",")), "--local", "--limit", "30"}, "", "vary");
+    setStatus("Finding similar sounds for " + juce::String((int)notes.size()) + " pads\xe2\x80\xa6"_u);
+    startAnalysis();
+}
+void Browser::applyPadMatch(const std::string& target) {
+    std::set<std::string> used;
+    for (auto& p : pads) if (p) used.insert(p->file);
+    for (auto& p : jam) if (p) used.insert(p->file);
+    if (target == "vary") {
+        // A close cousin on every unlocked pad: one of the few nearest, by chance.
+        int varied = 0;
+        for (int n = 0; n < 128; ++n) {
+            auto& p = pads[(size_t)n];
+            if (!padSimilarAllowed(p) || padLocked[(size_t)n] || !padMatches.contains(p->id)) continue;
+            const auto list = padMatches[p->id].first;
+            std::vector<const Sample*> choices;
+            // Same kind of sound only: a crash stays a cymbal.
+            for (auto& m : list)
+                if (!used.contains(m.file) && (p->instrument.empty() || m.instrument == p->instrument) && choices.size() < 5) choices.push_back(&m);
+            if (choices.empty()) continue;
+            const auto& pick = *choices[(size_t)juce::Random::getSystemRandom().nextInt((int)choices.size())];
+            padMatches[pick.id] = {list, 0};
+            used.insert(pick.file);
+            p = pick;++varied;
+        }
+        updatePads();updateSelection();
+        setStatus(varied ? "Varied " + juce::String(varied) + (varied == 1 ? " pad" : " pads") + " with similar sounds"
+                         : juce::String("No similar sounds to vary with yet"), varied == 0);
+        return;
+    }
+    const bool jamPad = target.starts_with("jam:");
+    const int index = std::stoi(target.substr(4));
+    auto& slot = jamPad ? jam[(size_t)index] : pads[(size_t)index];
+    if (!slot || !padMatches.contains(slot->id)) return;
+    // Walk the first sample's list, so repeated use goes further from it rather than drifting.
+    auto [list, cursor] = padMatches[slot->id];
+    // The same kind of sound first; others only when it has run out.
+    for (size_t step = 0; step < list.size() * 2; ++step) {
+        const auto& m = list[(cursor + step) % list.size()];
+        if (used.contains(m.file)) continue;
+        if (step < list.size() && !slot->instrument.empty() && m.instrument != slot->instrument) continue;
+        if (jamPad && jamMisfitFor(m).isNotEmpty()) continue;
+        const auto was = text(slot->name);
+        padMatches[m.id] = {list, (cursor + step + 1) % list.size()};
+        slot = m;
+        if (jamPad) {updateJam();selectSlot(index, true);}
+        else {updatePads();selectPad(index, true);}
+        setStatus("Swapped " + was + " for " + text(m.name));
+        return;
+    }
+    setStatus(jamPad ? "No other similar loop fits the jam's tempo and key" : "No other similar sound on this machine", true);
+}
+void Browser::sliceLoop(const Sample& s) {
+    if (s.type != "loop" || s.file.empty()) {setStatus("Only loops on this machine can be sliced", true);return;}
+    changePage(Page::slice);
+    slicer->setLoop(s);
+    sliceList.repaint();
+}
+void Browser::toggleFavourite(const Sample& s) {
+    if (s.id.empty() || s.id.find('#') != std::string::npos) return;
+    schedule(Task::favourite, s.favourite ? std::vector<std::string>{"sample", "set", s.id, "favourite", "--clear"}
+                                          : std::vector<std::string>{"sample", "set", s.id, "favourite", "yes"});
+}
+void Browser::showSavedMenu() {
+    juce::PopupMenu menu, remove;
+    const auto current = effectiveQuery();
+    menu.addItem(1, "\xe2\x98\x85  Favourites"_u, true, current == "fav:yes");
+    if (!savedSearches.empty()) menu.addSectionHeader("Saved searches");
+    for (size_t i = 0; i < savedSearches.size(); ++i) {
+        menu.addItem(100 + (int)i, text(savedSearches[i].name), true, savedSearches[i].query == current);
+        remove.addItem(500 + (int)i, text(savedSearches[i].name));
+    }
+    menu.addSeparator();
+    menu.addItem(2, "Save this search\xe2\x80\xa6"_u, !current.empty() && !similarTo);
+    if (!savedSearches.empty()) menu.addSubMenu("Remove", remove);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&savedChip), [safe = juce::Component::SafePointer<Browser>(this)](int choice) {
+        if (!safe || choice <= 0) return;
+        auto apply = [&](const std::string& q) {
+            // The saved words carry their own type and sound, so the chips start clear.
+            safe->similarTo.reset();safe->similarity.clear();
+            safe->typeFilter.clear();safe->host.setting("type", "");
+            safe->allChip.setToggleState(true, juce::dontSendNotification);
+            safe->setSoundFilter("");
+            safe->query.setText(text(q), false);
+            safe->searchNow(true);
+        };
+        if (choice == 1) apply("fav:yes");
+        if (choice == 2) safe->saveSearch();
+        if (choice >= 100 && choice < 500 && choice - 100 < (int)safe->savedSearches.size()) apply(safe->savedSearches[(size_t)choice - 100].query);
+        if (choice >= 500 && choice - 500 < (int)safe->savedSearches.size())
+            safe->schedule(Task::saved, {"saved", "remove", safe->savedSearches[(size_t)choice - 500].name});
+    });
+}
+void Browser::saveSearch() {
+    const auto current = effectiveQuery();
+    auto* w = new juce::AlertWindow("Save search", "Name this search to find it again under Saved.", juce::MessageBoxIconType::NoIcon, this);
+    w->setLookAndFeel(&theme);
+    w->addTextEditor("name", searchWords(query.getText()).isNotEmpty() ? searchWords(query.getText()) : soundLabel(soundFilter));
+    w->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    w->enterModalState(true, juce::ModalCallbackFunction::create([safe = juce::Component::SafePointer<Browser>(this), w, current](int result) {
+        if (!safe || result != 1) return;
+        const auto name = w->getTextEditorContents("name").trim();
+        if (name.isEmpty()) return;
+        safe->schedule(Task::saved, {"saved", "add", ss(name), current});
+        safe->setStatus("Saved \xe2\x80\x9c"_u + name + "\xe2\x80\x9d under Saved"_u);
+    }), true);
+}
+
 // ----- Pages, status and settings ------------------------------------------------
 void Browser::changePage(Page p) {
+    // From Browse, the Slice page opens on the selected loop.
+    if (p == Page::slice && page == Page::browse)
+        if (auto s = selection(); s && s->type == "loop" && !s->file.empty()) slicer->setLoop(*s);
     page = p;
+    sliceTab.setToggleState(p == Page::slice, juce::dontSendNotification);
     browseTab.setToggleState(p == Page::browse, juce::dontSendNotification);
     instrumentsTab.setToggleState(p == Page::instruments, juce::dontSendNotification);
     kitsTab.setToggleState(p == Page::kits, juce::dontSendNotification);
     jamTab.setToggleState(p == Page::jam, juce::dontSendNotification);
     query.setTextToShowWhenEmpty(p == Page::instruments ? "Filter instruments" :
         p == Page::jam ? "Pack or style, e.g. house, or leave empty for anything"_u :
+        p == Page::slice ? "Find a loop to slice"_u :
         "Search samples  \xe2\x80\x94  kick, bass loop, bpm:120..128, key:\"A minor\""_u, faint);
     if (p == Page::kits) requestFolderKits();
     if (foldersShown()) {requestFolders();rebuildFolderRows();}
@@ -948,6 +1253,7 @@ const Candidate* Browser::selectedCandidate() const {
     return row >= 0 && row < (int)candidates.size() ? &candidates[(size_t)row] : nullptr;
 }
 std::optional<Sample> Browser::selection() const {
+    if (page == Page::slice) return slicer->loop();
     if (page == Page::kits) return pads[(size_t)selectedPad];
     if (page == Page::jam) return jam[(size_t)jamSelected];
     if (page == Page::instruments) {
@@ -973,6 +1279,9 @@ void Browser::updateSelection(bool doAudition) {
     for (auto* b : {(juce::Component*)&playButton, (juce::Component*)&insertButton, (juce::Component*)&addPadButton,
                     (juce::Component*)&buildButton})
         b->setEnabled(ok);
+    similarButton.setEnabled(s.has_value());
+    sliceButton.setEnabled(ok && s->type == "loop");
+    sliceButton.setTooltip(ok && s->type != "loop" ? "Only loops can be sliced" : "Cut this loop into a kit on the Slice page");
     auto* c = selectedCandidate();
     const bool complete = c && !c->samples.empty() && c->available == (int)c->samples.size();
     buildInstrumentButton.setEnabled(complete && !busy[2]);
@@ -993,8 +1302,13 @@ void Browser::updateSelection(bool doAudition) {
 void Browser::audition(const std::optional<Sample>& s) {
     if (!s || s->file.empty()) return;
     std::string error;
-    if (!host.preview(s->file, volume.getValue(), loopToggle.getToggleState(), error)) {setStatus(text(error), true);return;}
+    const bool slice = s->sliceStart && s->sliceEnd;
+    if (!host.preview(s->file, volume.getValue(), loopToggle.getToggleState() && !slice, error, s->sliceStart.value_or(0), s->sliceEnd.value_or(-1),
+                      s->attack.value_or(sliceAttack), s->fade.value_or(sliceFade))) {
+        setStatus(text(error), true);return;
+    }
     playingFile = s->file;
+    if (slice) startTimerHz(120);
     playButton.setIcon(Icon::stop);padPlay.setIcon(Icon::stop);
     table.repaint();regionList.repaint();padGrid.repaint();jamGrid.repaint();
     setStatus("Previewing " + text(s->name));
@@ -1008,6 +1322,7 @@ void Browser::stopPreview() {
     playingFile.clear();
     playButton.setIcon(Icon::play);padPlay.setIcon(Icon::play);
     waveform.setPosition(-1);
+    if (slicer) slicer->setPosition(-1);
     table.repaint();regionList.repaint();
 }
 void Browser::insertSelection() {
@@ -1301,6 +1616,7 @@ void Browser::showPadContextMenu(int n) {
     menu.addItem(1, "Preview", filled);
     menu.addItem(4, "Reroll", !kitPool.roles.empty() && !roleOf(n).empty() && !padLocked[(size_t)n]);
     menu.addItem(5, padLocked[(size_t)n] ? "Unlock" : "Lock", filled);
+    menu.addItem(6, "Similar sound (S)", padSimilarAllowed(pads[(size_t)n]) && !padLocked[(size_t)n]);
     menu.addItem(2, "Move to…"_u, filled);
     menu.addItem(3, "Clear", filled);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(juce::Desktop::getMousePosition(), juce::Desktop::getMousePosition()).expanded(1)),
@@ -1308,6 +1624,7 @@ void Browser::showPadContextMenu(int n) {
             if (!safe) return;
             if (choice == 4) safe->rerollPad(n);
             if (choice == 5) safe->toggleLock(n);
+            if (choice == 6) safe->similarForPad(false, n);
             if (!safe->pads[(size_t)n]) return;
             if (choice == 1) safe->audition(safe->pads[(size_t)n]);
             if (choice == 2) safe->showPadMenu(*safe->pads[(size_t)n], &safe->padMove, n);
@@ -1381,6 +1698,7 @@ void Browser::showSuggestMenu() {
     const auto words = query.getText().trim();
     menu.addItem(1, "Random kit from one pack");
     menu.addItem(2, words.isEmpty() ? juce::String("Random kit from your search") : "Random kit from \xe2\x80\x9c"_u + words + "\xe2\x80\x9d"_u, words.isNotEmpty());
+    menu.addItem(4, "Vary unlocked pads with similar sounds", std::any_of(pads.begin(), pads.end(), [](auto& p) { return p.has_value(); }));
     menu.addSeparator();
     menu.addSectionHeader("Complete kits in your library");
     if (folderKits.empty()) menu.addItem(3, busy[3] ? "Finding kits\xe2\x80\xa6"_u : juce::String("None found"), false);
@@ -1405,6 +1723,7 @@ void Browser::showSuggestMenu() {
             if (!safe || choice <= 0) return;
             if (choice == 1) safe->suggestKit(false);
             if (choice == 2) safe->suggestKit(true);
+            if (choice == 4) safe->varyKit();
             if (choice >= 100 && choice - 100 < (int)safe->folderKits.size()) safe->loadFolderKit(safe->folderKits[(size_t)choice - 100]);
         });
 }
@@ -1908,6 +2227,21 @@ void Browser::paintCell(juce::Graphics& g, int row, int col, int w, int h, bool 
         return;
     case 1: {
         auto area = juce::Rectangle<int>(2, 0, w - 8, h);
+        if (s.favourite) {
+            g.setColour(warn);g.setFont(font(11.f));
+            g.drawText("\xe2\x98\x85"_u, area.removeFromLeft(14), juce::Justification::centredLeft);
+            area.removeFromLeft(2);
+        }
+        // In similar results, how close each is.
+        if (auto it = similarity.find(s.id); it != similarity.end() && !narrow()) {
+            auto meter = area.removeFromRight(70);
+            area.removeFromRight(8);
+            auto bar = meter.removeFromLeft(34).withSizeKeepingCentre(34, 4).toFloat();
+            g.setColour(line);g.fillRoundedRectangle(bar, 2.f);
+            g.setColour(accent.withAlpha(.85f));g.fillRoundedRectangle(bar.withWidth(bar.getWidth() * (float)std::clamp(it->second, 0.0, 1.0)), 2.f);
+            g.setColour(muted);g.setFont(font(11.f));
+            g.drawText(juce::String((int)std::round(it->second * 100)) + "%", meter, juce::Justification::centredRight);
+        }
         if (offline) {
             g.setFont(font(10.5f));
             const int tw = 50;
@@ -1935,9 +2269,16 @@ void Browser::paintCell(juce::Graphics& g, int row, int col, int w, int h, bool 
         g.drawText(soundLabel(s.instrument), cell.withTrimmedLeft(s.instrument.empty() ? 0 : 13), juce::Justification::centredLeft, true);
         return;
     case 3: g.drawText(typeLabel(s.type), cell, juce::Justification::centredLeft, true);return;
-    case 4: g.drawText(s.key.empty() ? juce::String("–"_u) : text(s.key), cell, juce::Justification::centredLeft, true);return;
+    case 4:
+        // Measured rather than named: faint, with "≈".
+        if (s.detectedKey) g.setColour(faint);
+        g.drawText(s.key.empty() ? juce::String("–"_u) : (s.detectedKey ? "\xe2\x89\x88 "_u : juce::String()) + text(s.key), cell, juce::Justification::centredLeft, true);
+        return;
     case 5: g.drawText(noteName(s.note), cell, juce::Justification::centredLeft, true);return;
-    case 6: g.drawText(bpmLabel(s.bpm), cell, juce::Justification::centredLeft, true);return;
+    case 6:
+        if (s.detectedBpm) g.setColour(faint);
+        g.drawText((s.detectedBpm ? "\xe2\x89\x88 "_u : juce::String()) + bpmLabel(s.bpm), cell, juce::Justification::centredLeft, true);
+        return;
     case 7: g.drawText(lengthLabel(s.duration), cell, juce::Justification::centredLeft, true);return;
     case 8: g.setColour(faint);g.drawText(formatLabel(s), cell, juce::Justification::centredLeft, true);return;
     default: return;
@@ -1978,6 +2319,10 @@ void Browser::cellClicked(int row, int, const juce::MouseEvent& e) {
     menu.addItem(3, "Add to pad…"_u, local);
     menu.addItem(4, "Build RS5K track", local);
     menu.addSeparator();
+    menu.addItem(6, "Find similar sounds (S)");
+    menu.addItem(7, "Slice into a kit\xe2\x80\xa6"_u, local && s.type == "loop");
+    menu.addItem(8, s.favourite ? "Remove from favourites (F)" : "Add to favourites (F)");
+    menu.addSeparator();
     menu.addItem(5, "Reveal in Finder", local);
     menu.showMenuAsync(juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<Browser>(this), s](int choice) {
         if (!safe) return;
@@ -1986,6 +2331,9 @@ void Browser::cellClicked(int row, int, const juce::MouseEvent& e) {
         if (choice == 3) safe->showPadMenu(s, &safe->addPadButton);
         if (choice == 4) safe->buildSelection();
         if (choice == 5) juce::File(text(s.file)).revealToUser();
+        if (choice == 6) safe->findSimilar(s);
+        if (choice == 7) safe->sliceLoop(s);
+        if (choice == 8) safe->toggleFavourite(s);
     });
 }
 juce::var Browser::getDragSourceDescription(const juce::SparseSet<int>& rows) {
@@ -2014,21 +2362,29 @@ bool Browser::shouldDropFilesWhenDraggedExternally(const juce::DragAndDropTarget
 bool Browser::keyPressed(const juce::KeyPress& key) {
     const auto cmd = juce::ModifierKeys::commandModifier;
     if (key == juce::KeyPress('f', cmd, 0) || (key.getTextCharacter() == '/' && !query.hasKeyboardFocus(true))) {
+        if (similarTo && page == Page::browse) clearSimilar();
         query.grabKeyboardFocus();query.selectAll();return true;
     }
     if (key == juce::KeyPress('1', cmd, 0)) {changePage(Page::browse);return true;}
     if (key == juce::KeyPress('2', cmd, 0)) {changePage(Page::instruments);return true;}
     if (key == juce::KeyPress('3', cmd, 0)) {changePage(Page::kits);return true;}
     if (key == juce::KeyPress('4', cmd, 0)) {changePage(Page::jam);return true;}
+    if (key == juce::KeyPress('5', cmd, 0)) {changePage(Page::slice);return true;}
+    if (page == Page::slice && slicer->handleKey(key)) return true;
     if (key == juce::KeyPress::escapeKey) {stopPreview();return true;}
     if (key == juce::KeyPress::spaceKey) {togglePreview();return true;}
     if (page == Page::browse) {
         if (key == juce::KeyPress::returnKey) {insertSelection();return true;}
         if (key.getTextCharacter() == 'p' || key.getTextCharacter() == 'P') {addPadButton.triggerClick();return true;}
+        if (auto letter = juce::CharacterFunctions::toLowerCase(key.getTextCharacter()); letter == 's' || letter == 'f') {
+            if (auto s = selection()) letter == 's' ? findSimilar(*s) : toggleFavourite(*s);
+            return true;
+        }
     }
     const auto letter = juce::CharacterFunctions::toLowerCase(key.getTextCharacter());
     if (page == Page::jam) {
         if (letter == 'g') {generateJam();return true;}
+        if (letter == 's') {similarForPad(true, jamSelected);return true;}
         if (letter == 'r') {key.getModifiers().isShiftDown() ? rerollJam.triggerClick() : rerollSlot(jamSelected);return true;}
         if (letter == 'l' && jam[(size_t)jamSelected]) {jamLocked[(size_t)jamSelected] = !jamLocked[(size_t)jamSelected];updateJam();return true;}
         if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) {
@@ -2057,6 +2413,7 @@ bool Browser::keyPressed(const juce::KeyPress& key) {
     if (page == Page::kits) {
         if (letter == 'r') {key.getModifiers().isShiftDown() ? rerollKit.triggerClick() : rerollPad(selectedPad);return true;}
         if (letter == 'l') {toggleLock(selectedPad);return true;}
+        if (letter == 's') {similarForPad(false, selectedPad);return true;}
         if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) {padClear.triggerClick();return true;}
         auto notes = visibleNotes();
         auto it = std::find(notes.begin(), notes.end(), selectedPad);
@@ -2089,23 +2446,29 @@ void Browser::resized() {
         dockButton.setBounds(h.removeFromRight(30));
         h.removeFromLeft(thin ? 22 : 104);
         const int kitsWidth = 48, browseWidth = thin ? 66 : 74, instrumentsWidth = thin ? 92 : 104,
-                  jamWidth = 48, tabsWidth = browseWidth + instrumentsWidth + kitsWidth + jamWidth + 6;
+                  jamWidth = 48, sliceWidth = 54, tabsWidth = browseWidth + instrumentsWidth + kitsWidth + jamWidth + sliceWidth + 6;
         tabsArea = h.removeFromLeft(tabsWidth).withSizeKeepingCentre(tabsWidth, 32);
         auto t = tabsArea.reduced(3);
         browseTab.setBounds(t.removeFromLeft(browseWidth));
         instrumentsTab.setBounds(t.removeFromLeft(instrumentsWidth));
         kitsTab.setBounds(t.removeFromLeft(kitsWidth));
         jamTab.setBounds(t.removeFromLeft(jamWidth));
+        sliceTab.setBounds(t.removeFromLeft(sliceWidth));
     }
     statusArea = area.removeFromBottom(26);
 
-    const bool browse = page == Page::browse, instruments = page == Page::instruments, kits = page == Page::kits, jamPage = page == Page::jam;
+    const bool browse = page == Page::browse, instruments = page == Page::instruments, kits = page == Page::kits, jamPage = page == Page::jam,
+               slicePage = page == Page::slice;
     for (juce::Component* c : {(juce::Component*)&table, (juce::Component*)&waveform, (juce::Component*)&playButton,
                                (juce::Component*)&loopToggle, (juce::Component*)&autoToggle, (juce::Component*)&volume,
                                (juce::Component*)&addPadButton, (juce::Component*)&buildButton, (juce::Component*)&insertButton,
                                (juce::Component*)&allChip, (juce::Component*)&oneShotChip, (juce::Component*)&loopChip,
-                               (juce::Component*)&soundChip})
+                               (juce::Component*)&soundChip, (juce::Component*)&savedChip, (juce::Component*)&similarButton,
+                               (juce::Component*)&sliceButton})
         c->setVisible(browse);
+    similarChip.setVisible(browse && similarTo.has_value());
+    slicer->setVisible(slicePage);
+    sliceList.setVisible(false);
     for (juce::Component* c : {(juce::Component*)&candidateList, (juce::Component*)&regionList, (juce::Component*)&keyMap,
                                (juce::Component*)&gmSwitch, (juce::Component*)&loadPadsButton, (juce::Component*)&buildInstrumentButton})
         c->setVisible(instruments);
@@ -2133,9 +2496,14 @@ void Browser::resized() {
         if (thin) {
             query.setBounds(search.removeFromTop(44).withSizeKeepingCentre(search.getWidth(), 32));
             auto chips = search.removeFromTop(30);
-            for (auto* c : {&localChip, &allChip, &oneShotChip, &loopChip, &soundChip}) {
+            for (auto* c : {&localChip, &allChip, &oneShotChip, &loopChip, &soundChip, &savedChip}) {
                 const int w = juce::GlyphArrangement::getStringWidthInt(font(12.f), c->getButtonText()) + 22;
                 c->setBounds(chips.removeFromLeft(w).withSizeKeepingCentre(w, 26));chips.removeFromLeft(5);
+            }
+            if (similarTo) {
+                // Over the search box: the words are not part of a similar search.
+                auto q = query.getBounds().reduced(36, 3);
+                similarChip.setBounds(q.removeFromLeft(std::min(q.getWidth(), juce::GlyphArrangement::getStringWidthInt(font(12.f), similarChip.getButtonText()) + 26)));
             }
         } else {
             search = search.withSizeKeepingCentre(search.getWidth(), 34);
@@ -2143,13 +2511,17 @@ void Browser::resized() {
             const int countWidth = 92;
             auto row = search;
             row.removeFromRight(countWidth);
-            for (auto* c : {&soundChip, &loopChip, &oneShotChip, &allChip, &localChip}) {
+            for (auto* c : {&soundChip, &loopChip, &oneShotChip, &allChip, &localChip, &savedChip}) {
                 const int w = juce::GlyphArrangement::getStringWidthInt(font(12.f), c->getButtonText()) + 24;
                 c->setBounds(row.removeFromRight(w).withSizeKeepingCentre(w, 28));
-                row.removeFromRight(c == &allChip ? 12 : 6);
+                row.removeFromRight(c == &allChip || c == &localChip ? 12 : 6);
             }
             juce::ignoreUnused(chips);
             query.setBounds(row.withTrimmedRight(4));
+            if (similarTo) {
+                auto q = row.reduced(36, 3);
+                similarChip.setBounds(q.removeFromLeft(std::min(q.getWidth() - 40, juce::GlyphArrangement::getStringWidthInt(font(12.f), similarChip.getButtonText()) + 26)));
+            }
         }
         const bool shortPanel = !thin && getHeight() < 480;
         const int previewHeight = thin ? 206 : shortPanel ? 56 : 156;
@@ -2163,6 +2535,8 @@ void Browser::resized() {
             playButton.setBounds(transport.removeFromLeft(32));transport.removeFromLeft(8);
             loopToggle.setBounds(transport.removeFromLeft(56).withSizeKeepingCentre(56, 26));transport.removeFromLeft(5);
             autoToggle.setBounds(transport.removeFromLeft(80).withSizeKeepingCentre(80, 26));transport.removeFromLeft(10);
+            similarButton.setBounds(transport.removeFromRight(72));transport.removeFromRight(8);
+            sliceButton.setVisible(false);
             volume.setBounds(transport.withSizeKeepingCentre(transport.getWidth(), 20));
             preview.removeFromTop(10);
             auto actions = preview.removeFromTop(30);
@@ -2181,7 +2555,9 @@ void Browser::resized() {
             insertButton.setButtonText("Insert");addPadButton.setButtonText("Pad  \xe2\x96\xbe"_u);buildButton.setButtonText("RS5K");
             insertButton.setBounds(row.removeFromRight(80));row.removeFromRight(6);
             buildButton.setBounds(row.removeFromRight(64));row.removeFromRight(6);
-            addPadButton.setBounds(row.removeFromRight(70));row.removeFromRight(12);
+            addPadButton.setBounds(row.removeFromRight(70));row.removeFromRight(8);
+            sliceButton.setBounds(row.removeFromRight(56));row.removeFromRight(6);
+            similarButton.setBounds(row.removeFromRight(70));row.removeFromRight(12);
             waveform.setBounds(row);
             waveform.setVisible(row.getWidth() > 60);
         } else {
@@ -2197,7 +2573,9 @@ void Browser::resized() {
             insertButton.setButtonText("Insert on track");addPadButton.setButtonText("Add to pad  \xe2\x96\xbe"_u);buildButton.setButtonText("Build RS5K");
             insertButton.setBounds(actions.removeFromRight(128));actions.removeFromRight(8);
             buildButton.setBounds(actions.removeFromRight(100));actions.removeFromRight(8);
-            addPadButton.setBounds(actions.removeFromRight(112));
+            addPadButton.setBounds(actions.removeFromRight(112));actions.removeFromRight(16);
+            sliceButton.setBounds(actions.removeFromRight(64));actions.removeFromRight(6);
+            similarButton.setBounds(actions.removeFromRight(80));
         }
         table.setBounds(area);
         emptyArea = area.withTrimmedTop(28);
@@ -2337,7 +2715,9 @@ void Browser::resized() {
         const int width = main.getWidth() - (gmLayout.getToggleState() ? padView.getScrollBarThickness() + 4 : 0);
         padGrid.setSize(width, padGrid.idealHeight(width, main.getHeight()));
     } else kitSampleList.setVisible(false);
+    // The Jam sidebar is hidden first, so it never lingers over another page's search box.
     jamList.setVisible(false);
+    for (auto* b : {&jamSideLoops, &jamSideFolders, &jamHereButton}) b->setVisible(false);
     if (jamPage) {
         const bool shortPanel = !thin && getHeight() < 480;
         const bool sidebar = getWidth() >= 820;
@@ -2394,7 +2774,19 @@ void Browser::resized() {
         main.removeFromTop(6);
         jamGrid.setBounds(main.withHeight(std::max(main.getHeight(), 44)));
     }
-    if (!kits) query.setVisible(true);
+    if (slicePage) {
+        const bool sidebar = getWidth() >= 820;
+        if (sidebar) {
+            auto column = area.removeFromLeft(300);
+            query.setBounds(column.removeFromTop(56).reduced(12, 10).withTrimmedLeft(2));
+            sidebarHintArea = column.removeFromTop(24).withTrimmedLeft(16).withTrimmedRight(10);
+            sliceList.setBounds(column);
+            sliceList.setVisible(true);
+        }
+        query.setVisible(sidebar);
+        slicer->setBounds(area.reduced(thin ? 10 : 18, 14));
+    }
+    if (!kits && !slicePage) query.setVisible(!(browse && similarTo));
     const bool tags = query.isVisible() && page != Page::instruments;
     tagButton.setVisible(tags);
     if (tags) {
@@ -2428,14 +2820,15 @@ void Browser::paint(juce::Graphics& g) {
     {
         g.setColour(hairline);g.fillRect(statusArea.getX(), statusArea.getY(), statusArea.getWidth(), 1);
         auto s = statusArea.reduced(narrow() ? 10 : 16, 0);
-        const bool working = busy[0] || busy[2] || busy[4];
+        const bool working = busy[0] || busy[2] || busy[4] || busy[8] || busy[9];
         dot(g, (float)s.getX(), (float)s.getCentreY(), statusError ? error : working ? warn : accent, 6.f);
         g.setFont(font(11.f));g.setColour(statusError ? error : muted);
-        auto message = working && !statusError ? (busy[2] || busy[4] ? status : juce::String("Searching…"_u)) : status;
+        auto message = working && !statusError ? (busy[0] && !similarTo ? juce::String("Searching…"_u) : status) : status;
         if (!narrow()) {
-            juce::String hints = page == Page::browse ? "Space preview    \xe2\x86\x91\xe2\x86\x93 move    \xe2\x86\xa9 insert    P add to pad    Drag to arrange"_u
-                               : page == Page::kits   ? "Arrows select    Space preview    R reroll    L lock    Drag pads to move"
-                               : page == Page::jam    ? "G generate    Space preview    R reroll    L lock    Drag loops to arrange"
+            juce::String hints = page == Page::browse ? "Space preview    \xe2\x86\xa9 insert    P add to pad    S similar    F favourite"_u
+                               : page == Page::kits   ? "Arrows select    Space preview    R reroll    S similar    L lock"
+                               : page == Page::jam    ? "G generate    Space preview    R reroll    S similar    L lock"
+                               : page == Page::slice  ? "Right-click a slice for its pad    Drag its end tab to stop it short    Scroll to zoom    Drag a line to move it    Double-click adds    \xe2\x8c\xa5-click removes"_u
                                                       : "Space preview    \xe2\x86\xa9 build"_u;
             const int hw = juce::GlyphArrangement::getStringWidthInt(font(11.f), hints);
             g.setColour(faint);g.drawText(hints, s.removeFromRight(hw), juce::Justification::centredRight);
@@ -2445,12 +2838,23 @@ void Browser::paint(juce::Graphics& g) {
         g.drawText(message, s.withTrimmedLeft(12), juce::Justification::centredLeft, true);
     }
     if (page == Page::browse) {
+        // Similar mode: the search box holds only what the results are like.
+        if (similarTo) {
+            g.setColour(well);g.fillRoundedRectangle(query.getBounds().toFloat(), 8.f);
+            g.setColour(line);g.drawRoundedRectangle(query.getBounds().toFloat().reduced(.5f), 8.f, 1.f);
+            auto q = query.getBounds();
+            drawIcon(g, Icon::search, juce::Rectangle<float>((float)q.getX() + 11, (float)q.getCentreY() - 7.5f, 15, 15), faint);
+            g.setColour(faint);g.setFont(font(12.f));
+            g.drawText("Closest first"_u, q.withTrimmedLeft(similarChip.getRight() - q.getX() + 12).withTrimmedRight(10),
+                       juce::Justification::centredLeft, true);
+        }
         // Count next to the chips
         if (!narrow()) {
             auto r = query.getBounds().withX(getWidth() - 16 - 92).withWidth(92);
             g.setColour(faint);g.setFont(font(12.f));
             const int n = (int)samples.size();
-            g.drawText(busy[0] ? juce::String() : juce::String(n) + (n == 500 ? "+ samples" : n == 1 ? " sample" : " samples"), r, juce::Justification::centredRight);
+            g.drawText(busy[0] ? juce::String() : similarTo ? juce::String(n) + " similar"
+                       : juce::String(n) + (n == 500 ? "+ samples" : n == 1 ? " sample" : " samples"), r, juce::Justification::centredRight);
         }
         // Preview strip background and sample facts
         auto strip = juce::Rectangle<int>(0, narrow() ? waveform.getY() - 44 : std::min(waveform.getY(), playButton.getY()) - 12, getWidth(), 0).withBottom(statusArea.getY());
@@ -2466,9 +2870,10 @@ void Browser::paint(juce::Graphics& g) {
                 g.drawText(text(s->library) + " \xe2\x80\xba "_u + text(s->relative), r.removeFromTop(16), juce::Justification::centredLeft, true);
                 int x = r.getX();
                 const int y = r.getBottom() - 20;
+                if (s->favourite) x = tag(g, x, y, "\xe2\x98\x85 Favourite"_u);
                 if (!s->instrument.empty()) x = tag(g, x, y, soundLabel(s->instrument), soundColour(s->instrument));
-                if (s->bpm) x = tag(g, x, y, bpmLabel(s->bpm) + " BPM");
-                if (!s->key.empty()) x = tag(g, x, y, text(s->key));
+                if (s->bpm) x = tag(g, x, y, (s->detectedBpm ? "\xe2\x89\x88 "_u : juce::String()) + bpmLabel(s->bpm) + " BPM");
+                if (!s->key.empty()) x = tag(g, x, y, (s->detectedKey ? "\xe2\x89\x88 "_u : juce::String()) + text(s->key));
                 else if (s->note) x = tag(g, x, y, "Root " + noteName(s->note));
                 x = tag(g, x, y, lengthLabel(s->duration));
                 if (x < r.getRight() - 90 && s->rate) tag(g, x, y, formatLabel(*s, true));
@@ -2629,6 +3034,15 @@ void Browser::paint(juce::Graphics& g) {
                            + " \xc2\xb7 original speed \xc2\xb7 one undo step"_u,
                        jamFooterArea, juce::Justification::centredLeft, true);
         }
+    }
+    if (page == Page::slice && sliceList.isVisible()) {
+        g.setColour(hairline);
+        g.fillRect(sliceList.getRight(), headerArea.getBottom(), 1, statusArea.getY() - headerArea.getBottom());
+        g.fillRect(sliceList.getX(), sliceList.getY() - 1, sliceList.getWidth(), 1);
+        g.setColour(faint);g.setFont(font(11.f));
+        const int n = (int)samples.size();
+        g.drawText(busy[0] ? "Searching\xe2\x80\xa6"_u : n == 0 ? juce::String("No loops match") : juce::String(n) + (n == 1 ? " loop" : " loops") + " \xc2\xb7 choose one to slice"_u,
+                   sidebarHintArea, juce::Justification::centredLeft, true);
     }
     if (page == Page::kits) {
         if (kitSampleList.isVisible()) {

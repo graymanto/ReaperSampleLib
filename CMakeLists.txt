@@ -56,7 +56,7 @@ if(SAMPLELIB_BUILD_EXTENSION)
   if(NOT EXISTS "${sdkroot}/WDL/swell/swell.h")
     message(FATAL_ERROR "The SDK needs WDL/swell alongside sdk/. See README.")
   endif()
-  add_library(reaper_samplelib MODULE src/Extension_mac.mm src/Host.cpp src/Browser.cpp src/Theme.cpp src/Widgets.cpp)
+  add_library(reaper_samplelib MODULE src/Extension_mac.mm src/Host.cpp src/Browser.cpp src/SlicePage.cpp src/Theme.cpp src/Widgets.cpp)
   target_include_directories(reaper_samplelib PRIVATE "${sdkroot}/sdk" "${sdkroot}")
   target_compile_definitions(reaper_samplelib PRIVATE
     SWELL_PROVIDED_BY_APP=1 JUCE_STANDALONE_APPLICATION=0 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
@@ -70,7 +70,7 @@ if(SAMPLELIB_BUILD_EXTENSION)
   # Development-only standalone shell around the same Browser component, with a
   # stub Host (JUCE audio preview, logged track actions). Not part of `all`.
   juce_add_gui_app(samplelib_preview PRODUCT_NAME "SampleLib Preview")
-  target_sources(samplelib_preview PRIVATE preview/PreviewApp.cpp preview/PreviewHost.cpp src/Browser.cpp src/Theme.cpp src/Widgets.cpp)
+  target_sources(samplelib_preview PRIVATE preview/PreviewApp.cpp preview/PreviewHost.cpp src/Browser.cpp src/SlicePage.cpp src/Theme.cpp src/Widgets.cpp)
   target_compile_definitions(samplelib_preview PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
   target_link_libraries(samplelib_preview PRIVATE samplelib_core
     juce::juce_gui_basics juce::juce_audio_utils juce::juce_audio_formats juce::juce_audio_devices

@@ -1,95 +1,255 @@
-# ReaperSampleLib 0.1.0
+# SampleLib for REAPER
 
-Mac-first native REAPER extension for the separate SampleLib C# CLI. The Apple Silicon build has been tested in REAPER 7.86.
+A sample browser that lives inside REAPER. Find a sound, hear it, and drop it
+into your project, or turn it into a playable instrument, a drum kit or a jam
+of loops, without leaving the arrange view.
 
-## What it does
+It is the REAPER front end for [SampleLib](../SampleLib), the catalogue that
+knows your sample packs: what each file is, where it lives on this machine, and
+what it sounds like. Your original files are never moved, renamed or edited.
 
-- A dark JUCE browser window launched from REAPER's Actions list; attempts native REAPER docking through a SWELL dialog hosting a JUCE NSView. Toggle **Dock / Float**. If a compatible SWELL container cannot be created, it uses a standalone JUCE floating window.
-- **Search:** words match prefixes and stems ("hindustan", "strings"), and underscore-separated names match word by word ("XRC string"). Type `@` (or press the @ button) for the catalogue's sounds, types, keys, tempos and packs with counts; `@min` narrows to minor keys, `@bpm` lists tempos, `@key:f` keys starting with F. On Browse a sound or type pick sets its chip; elsewhere it inserts the filter (`key:"F minor"`, `bpm:123.5..124.5`, `pack:"…"`).
-- **Browse:** one search field with Local only, One-shot/Loop and sound filter chips. Sortable columns: sound, type, key, root, BPM, length and format; the table hides columns as the panel narrows, and a stacked two-line list is used below 640 px. The preview strip shows the sample's facts and a waveform with a live playhead, plus play/stop, loop, auto-play, volume, Add to pad, Build RS5K and Insert on track. Rows drag into REAPER's arrange view or onto kit pads. Right-click for the same actions and Reveal in Finder.
-- **Instruments:** SampleLib's suggestions with mode, folder, availability and confidence. Shows a keyboard mapping preview (from the CLI dry run) and the per-region sample list. Build RS5K track creates the mapped instrument; Load into pads opens a one-shot bank in Kits, optionally placing recognised drums on General MIDI notes.
-- **Kits:** a named kit over all 128 notes. Use either 16 pads with bank paging or a General MIDI layout grouped by kicks/snares, hats, toms, cymbals and percussion. The sidebar has three lists. **Samples** shows the search results. **Folders** shows the library's drum folders as a tree, filtered by the search; whole-kit folders are marked KIT and load with Return or double-click. Any folder or pack can be the source for **Random kit from here**. **Unplaced** lists samples a load could not give a note: click to hear one, double-click to put it on the selected pad (selection moves to the next empty pad), drag it onto any pad, or use Fill empty pads. Footer **Random kit** uses the chosen folder, else the search on Samples, else a random pack; Reroll and L lock as before. **Create kit track** has two outputs, chosen with ▾: one track with every RS5K inside one FX container, or a folder holding a MIDI track plus one track per pad. The MIDI track is armed and has MIDI-only sends to the pad tracks, so each sound gets its own FX and pan. Either way it is one undo step.
-- **Jam:** sixteen pads on C3–D#4 filled with loops that share a tempo (and a key, or its relative, for tonal loops): rows for drums and percussion, bass, music, then vocals and effects. Roles are where loops go first, not limits: when a role runs out, its pads take loops from the roles with the most to spare, and a filled pad names what it holds. The search, BPM and key boxes are the criteria, and empty means any: a BPM range such as 118-124 picks one tempo inside it, since loops play at their own speed. **Folders** in the sidebar lists the folders holding loops (at the BPM asked for); Jam from this folder makes it the source for every Generate until you clear the "From …" chip. **Loops** lists exactly what matches the boxes and folder; after a Generate, loops that would not fit the pads (another tempo or key) are dimmed, and the header counts how many fit. Double-click a loop to put it on the selected pad, or drag it to any pad. From Browse, **Add to pad ▾** also lists the jam pads, grouped as Empty, Replace (with the loop each holds) and Locked, and warns when the loop is off the jam's tempo. While dragging, the pad under the pointer says Drop here, Replace <name>, Swap, or Locked; a locked jam pad refuses a drop until unlocked, and the sidebar names what a double-click would replace. A hand-placed loop is locked; with the boxes empty, locked loops set the tempo and key the next Generate fills around (the status line says so). R rerolls a pad, Shift+R the unlocked ones, L locks. Create jam track makes one RS5K per loop that plays while the key is held.
-- Keyboard: ⌘F or / search, ⌘1–4 pages, Space preview, Esc stop, Return insert, P add to pad; on Kits the arrows select pads and Delete clears.
-- No copying, renaming, indexing or editing original samples. The existing SampleLib database, rules and cross-machine path configuration remain authoritative.
+The extension is a native REAPER plugin for macOS (Apple Silicon and Intel), tested with REAPER 7.86.
 
-The browser does not require a server, .NET embedding, or knowledge of SQLite. It invokes the existing CLI off the UI thread. Native preview, track creation and docking are implemented by REAPER itself. No VST/AU is involved.
+## A quick tour
 
-## Build on macOS
+Open it from the Actions list (**SampleLib: Open sample browser**). It can float
+or dock like any REAPER window. There are five pages along the top; ⌘1 to ⌘5 jump
+between them.
 
-Prerequisites: REAPER 7 (native architecture), Xcode command line tools, CMake 3.24+, network access for first build, and the working SampleLib CLI. Use the architecture of the actual REAPER process, not necessarily the hardware.
+### Browse: find a sound
+
+Type what you are after: `kick`, `warm pad`, `bass loop`. Words match the start
+of words, so `hindustan` finds "Hindustani" and `XRC string` finds
+`XRC_Ab_Dilruba_String_01`. Type `@` (or press **@**) to pick from the sounds,
+types, keys, tempos and packs in your library, each with a count.
+
+The chips beside the search narrow things down: **Local only** hides samples on
+drives that are not connected, **One-shots / Loops** and the sound menu filter
+by kind. Select a sample to see its waveform and facts; Space plays it, and
+**Auto-play** plays each one as you move through the list.
+
+From there:
+
+- **Insert on track** (Return) puts it on the selected track at the edit cursor,
+  or drag the row straight into the arrange view.
+- **Build RS5K** makes a track with a sampler playing it. Tonal one-shots play
+  across the keyboard from their root note.
+- **Add to pad** puts it on a kit or jam pad.
+- **Similar** (S) lists the sounds in your library closest to this one, with a
+  meter showing how close. The type and sound chips still apply, so you can ask
+  for "snares that sound like this kick's snap". Click × on the
+  *Like …* chip, or press ⌘F, to go back to searching.
+- **Slice** opens a loop on the Slice page.
+- **F** marks a favourite (★). **Saved ▾** brings back your favourites and any
+  search you have saved, chips included.
+
+A tempo or key that SampleLib measured from the audio, rather than read from the
+name, is shown faintly with ≈. Treat those as good guesses.
+
+### Instruments: play a multisample
+
+SampleLib groups samples that belong together, such as a flute recorded note by
+note or a sampler patch, into instruments. Pick one to see how it would map
+across the keyboard, then **Build RS5K track**. A one-shot bank can instead go
+onto the Kits pads with **Load into pads**.
+
+### Kits: build a drum kit
+
+Sixteen pads, or every General MIDI drum note grouped into kicks and snares,
+hats, toms, cymbals and percussion. Fill them however suits you:
+
+- drag samples from the sidebar or Browse onto pads;
+- **Folders** lists the drum folders in your library; load a whole kit, or ask
+  for a **Random kit from here**;
+- **Random kit** picks a kick, snare, hats and more from one pack, your search
+  or that folder. **Reroll** (Shift+R) changes every unlocked pad, R changes one,
+  and L locks a pad you want to keep;
+- **Similar sound** (S, or right-click a pad) swaps a pad for the next closest
+  sound of the same kind. **Random kit ▾ › Vary unlocked pads** does that to the
+  whole kit at once, so you can keep a kit's character while trying new sounds.
+
+**Create kit track** makes one track with a sampler per pad inside an FX
+container. Choose ▾ for a folder instead: a MIDI track feeding one track per pad,
+so every sound gets its own effects and pan.
+
+### Jam: loops that fit together
+
+Set a tempo (or a range) and, if you like, a key, then **Generate**. Sixteen
+pads fill with loops that share that tempo and key: drums and percussion, bass,
+music, vocals and effects. Lock what you like, reroll the rest, and use
+**Similar loop** (S) on a pad to swap in something close that still fits the
+tempo and key. The sidebar lists every matching loop and dims the ones that would
+not fit. **Create jam track** gives you a track where each pad plays its loop
+while the key is held.
+
+### Slice: turn a loop into a kit or an instrument
+
+Pick a loop from the sidebar, or press **Slice** on one in Browse. SampleLib finds
+the hits and colours each slice by what it sounds like. A drum loop's slices are
+kick, snare, hat, open hat or percussion. A bass, keys or other tonal loop's slices
+are named by their note (**D#2**), or **Other** when they have no single clear
+pitch, such as chords and noise.
+
+- **Hits** cuts at each hit; raise **Sensitivity** to catch ghost notes.
+  **Grid** cuts at even steps of the loop's tempo instead.
+- Click a slice to hear it, or use ← → to step through. Drag a line to move a
+  cut, double-click to add one, and Alt-click a line (or Delete) to remove one.
+- Scroll (or pinch) to zoom around the pointer, right down to single samples;
+  scroll sideways, Shift-scroll or drag the bar underneath to move along. Z zooms
+  to the selected slice, + and − zoom, 0 shows the whole loop.
+- **Every slice** puts each slice on its own pad, in order, so the pattern
+  replays the loop exactly. **Notes** puts each note found on its own key and
+  plays them as an instrument: each one covers the keys up to halfway to the
+  next, repitched, and is tuned to the nearest note (the info line shows how far
+  off it was, such as −30¢). A note heard more than once uses its longest take,
+  and slices with no clear pitch are left out. **Sounds** puts each distinct
+  sound on its own pad from C2, for percussion that General MIDI has no place
+  for (tabla, body percussion): the **Fewer sounds / more** slider sets how
+  alike slices must be to share a pad. **Kit** keeps one or two of each kind of hit on
+  General MIDI notes and plays the rest from those, which gives a compact kit
+  you can play by hand. SampleLib picks the cleanest hit of each kind, not the
+  loudest, since in a loop the loudest kick usually has a clap on top.
+- In Kit, the slice each pad uses carries a filled tag (**36 Kick**) and the
+  others show which pad plays them (→ 36). The pads are listed under the
+  waveform: click one to hear it and mark every slice it plays, click again for
+  the other slices you could use instead.
+- To choose for yourself, step through with the arrows and press Return on the
+  hit you like: it becomes the sound of the pad it plays. Or right-click any
+  slice to put it on any General MIDI note (a shaker on 70, a clap on 39), choose
+  which pad plays it in the pattern, leave it out, or put back SampleLib's choice.
+  In Notes and Sounds the same menu puts a slice on any key, and in Sounds
+  **Give it its own pad** (or P) puts it on the next free note. Right-click a pad
+  in the strip (or double-click it) to name it, such as **Dha** or **Na**; the name
+  goes on the RS5K and track. **Move to another note** swaps it with any pad there.
+  Your choices stay when you move cuts.
+- When the detected note is wrong (two notes at once, a drone under a melody),
+  set it by ear: **T** plays a reference tone at the slice's note to compare with
+  Space, and ↑ ↓ move the note a semitone (Shift: an octave) and play the tone
+  again. The right-click menu has **Its note is…** with the notes nearby, every
+  octave, **No note**, and **Back to the detected** note. A note set by ear moves
+  to its key in Notes and is played as it is, not tuned.
+- The selected slice shows its envelope. Drag the tab at its end to stop it short
+  without moving the next cut, and the dots at the top to set its fade in and
+  fade out (they appear once the slice is wide enough; Z zooms to it).
+  Double-click a handle to reset it. The waveform is drawn through the envelope,
+  previews play it, and RS5K gets the stop, attack and release.
+- Right-click a slice and choose **Make an instrument track from it** to play that
+  one slice across the keyboard from its detected note (C4 without one).
+- With **MIDI pattern** on, creating the kit also writes a MIDI item at the edit
+  cursor that plays the loop's rhythm on the new pads. It is written in beats,
+  so it follows your project's tempo.
+
+**Create kit track** (**Create instrument** in Notes) works as on the Kits page, and **Load into kit pads** puts
+the slices on the Kits page to mix with other sounds. Nothing is cut out of the
+file: each pad plays its part of the original.
+
+### Things worth knowing
+
+- Every change to your project is one undo step, and a failure leaves nothing
+  half made.
+- Similar sounds, measured tempos and keys come from a short analysis of each
+  sample. The first time you ask for similar sounds, SampleLib starts measuring
+  the rest of your library in the background and the status line shows how far
+  it has got. A library of about 5,000 samples takes around a minute.
+- Offline samples (on a disconnected drive) still show in searches with Local
+  only off, so you know they exist, but cannot be played or used.
+
+## Keyboard
+
+| Key | Where | Does |
+| --- | --- | --- |
+| ⌘1 to ⌘5 | anywhere | Browse, Instruments, Kits, Jam, Slice |
+| ⌘F or / | anywhere | search |
+| Space / Esc | anywhere | preview / stop |
+| Return | Browse | insert on the selected track |
+| P | Browse | add to a pad |
+| S | Browse, Kits, Jam | similar sounds |
+| F | Browse | favourite |
+| Arrows | Kits, Jam, Slice | move between pads or slices |
+| R / Shift+R | Kits, Jam | reroll a pad / all unlocked pads |
+| L | Kits, Jam | lock a pad |
+| G | Jam | generate |
+| Delete | Kits, Jam, Slice | clear a pad / remove a cut |
+| Return | Slice (Kit, Sounds, Notes) | use the selected slice for the pad or key it plays |
+| T | Slice | a reference tone at the selected slice's note |
+| ↑ ↓ (Shift) | Slice | the slice's note a semitone (an octave) up or down, by ear |
+| P | Slice (Sounds) | give the selected slice its own pad |
+| Z, +, −, 0 | Slice | zoom to the slice, in, out, whole loop |
+
+## Install
+
+You need REAPER 7, and SampleLib built and set up with your libraries (see its
+README). The browser looks for the SampleLib executable at `~/bin/samplib`, then
+on REAPER's PATH; choose another in **Settings** (⚙).
+
+To build and install from source, you need Xcode's command line tools and
+CMake 3.24 or later. Then run:
 
 ```sh
-./dev.sh build   # Build the Release extension
-./dev.sh test    # Build and run the standalone core tests
-./dev.sh deploy  # Build and install into REAPER's UserPlugins
-./dev.sh preview [--size 1120x720] [--page kits] [--snapshot out.png]
-                 # Standalone JUCE app hosting the same UI, no REAPER needed
+./dev.sh deploy
 ```
 
-The preview app hosts the real `sl::Browser` with a stub host: JUCE audio preview, and insert/build calls logged to stderr after the same plan validation. It takes its settings from REAPER's `SampleLibExtension` section on first run. `--snapshot` renders a 2× PNG after the CLI answers, then quits.
+Restart REAPER, open the Actions list, find **SampleLib: Open sample browser**
+and run it. Give it a shortcut or toolbar button if you like.
 
-`deploy` defaults to `~/Library/Application Support/REAPER/UserPlugins`. Set `REAPER_USER_PLUGINS_DIR` to another profile's `UserPlugins` directory if needed. Restart REAPER after deploying. For Intel REAPER on Apple Silicon, run `REAPER_ARCH=x86_64 ./dev.sh deploy`.
+`deploy` installs into `~/Library/Application Support/REAPER/UserPlugins`. Set
+`REAPER_USER_PLUGINS_DIR` for another REAPER profile, and `REAPER_ARCH=x86_64`
+for an Intel REAPER on Apple Silicon.
 
-The scripts require the same native build dependencies as the direct CMake commands below.
+If REAPER ever fails to start after an update, quit it and remove
+`reaper_samplelib.dylib` from that folder. If only docking misbehaves, press
+**Float window** in the browser, or set `dock=0` under `[SampleLibExtension]` in
+`reaper-extstate.ini` while REAPER is closed.
+
+## Development
 
 ```sh
-xcode-select --install        # only if not already installed
-brew install cmake           # if needed
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+./dev.sh build     # Release build of the extension
+./dev.sh test      # core tests, no REAPER needed
+./dev.sh deploy    # build and install
+./dev.sh preview [--size 1120x720] [--page slice] [--query "kick"] [--then similar] [--snapshot out.png]
 ```
 
-On Intel REAPER substitute `x86_64` for `arm64` (use a separate build directory when switching). CMake fetches JUCE 8.0.8, nlohmann/json 3.11.3, and pinned REAPER SDK/WDL revisions. No dependency code is included in this archive. Respect upstream licenses when redistributing. Local checkouts can be provided via `SAMPLELIB_JUCE_DIR`, `SAMPLELIB_REAPER_SDK_DIR` (root containing sdk/ and WDL/swell/), and `SAMPLELIB_JSON_INCLUDE` (directory containing nlohmann/json.hpp).
+The preview app runs the real browser in a plain window with a stand-in host.
+Preview plays through JUCE, and track changes are written to stderr after the
+same checks. It is the quickest way to work on the interface. `--then` can run
+`suggest`, `generate`, `similar`, `slice` or `vary` once the window is up, and
+`--snapshot` saves a PNG and quits.
 
-1. In REAPER, use **Options > Show REAPER resource path in explorer/finder**.
-2. Quit REAPER. Run `./dev.sh deploy` or copy `build/reaper_samplelib.dylib` into the resource directory's `UserPlugins` folder manually.
-3. Restart REAPER, open Actions, find **SampleLib: Open sample browser**, then Run. Assign a keyboard shortcut or toolbar action if desired.
-4. The browser looks for `~/bin/samplib` by default, then uses REAPER's PATH. To choose a different executable or catalogue home, use **Settings**. Executable paths can be absolute or start with `~/`. GUI-launched REAPER may not inherit your shell PATH. Use an executable apphost or wrapper that accepts argv and writes JSON.
-5. Search for a familiar local sample; try Preview and Insert. Try switching between Dock and Float.
+CMake fetches JUCE 8.0.8, nlohmann/json 3.11.3 and pinned REAPER SDK and WDL
+revisions on the first build. Point `SAMPLELIB_JUCE_DIR`,
+`SAMPLELIB_REAPER_SDK_DIR` or `SAMPLELIB_JSON_INCLUDE` at local checkouts to
+avoid the download.
 
-Before testing mutations, use a disposable REAPER project. Use the QA checklist in [docs/TESTING.md](docs/TESTING.md). If REAPER fails to open after installation, quit it and remove the dylib. If only docking is problematic, set `dock=0` under the `SampleLibExtension` section of reaper-extstate.ini while REAPER is closed, or use Float inside the browser.
+### How it fits together
 
-## CLI integration
+The extension owns no catalogue logic. Every search, suggestion, slice and
+similarity query is a run of the SampleLib command line in the background. The
+program and its arguments are passed directly, with no shell, and the extension
+reads JSON from stdout and errors from stderr. Only REAPER calls and drawing
+happen on REAPER's UI thread. Preview and track creation use REAPER's own APIs,
+and instruments are ReaSamplOmatic5000 (RS5K) instances, so no VST or AU is
+involved.
 
-The adapter was written against the initial SampleLib CLI source. Commands are invoked as individually escaped arguments (no shell):
+| Path | What |
+| --- | --- |
+| `src/Core.*` | CLI runner, JSON parsing, sample, plan, slice and pattern models, validation |
+| `src/Browser.*` | the pages, background worker, layout and interaction |
+| `src/SlicePage.*` | the Slice page |
+| `src/Widgets.*` | waveform, slice view, pad grid, key map |
+| `src/Theme.*` | colours, fonts, look and feel, icons |
+| `src/Host.*` | REAPER adapter: preview, inserting audio, RS5K tracks, MIDI patterns, undo |
+| `src/Extension_mac.mm` | entry point, action, docking and window management |
+| `preview/` | the standalone preview app and its stand-in host |
+| `tests/CoreTests.cpp` | core tests |
 
-```sh
-samplib --json search --limit 500 --local -- "flute"
-samplib --json discover --limit 500 --local -- "flute"
-samplib --json instrument build --candidate CANDIDATE_ID --dry-run
-```
+How RS5K is set up:
 
-An optional global `--home /path/to/catalogue` is added before the command. Results are parsed from stdout and errors from stderr. The extension never opens or modifies the index itself. The query syntax and applicable metadata filters are owned by the CLI; no separate competing search implementation. Results are limited to 500; improve pagination on both sides later. Offline results remain visible when Local only is disabled, but they cannot be played/inserted.
+- **Pitched samples:** a pitched sample spans up to two octaves either side of its root.
+- **Kit pads and slices:** these play at their own pitch on one note, and keep ringing after note-off. A slice sets RS5K's sample start and end offsets, its attack and its release (from the slice's fades).
+- **Sliced notes:** each covers the keys halfway to its neighbours, stops on note-off, and is tuned with RS5K's pitch adjust.
+- **Jam pads:** these play while the key is held.
+- **What is refused:** round robins are reduced to the first variation. Overlapping regions, loops and offline files are refused before anything is created.
 
-## RS5K mapping policy
-
-In **Browse**, right-click a local sample and choose **Assign to pad**, or select the sample and use the **Assign to pad** button. The menu shows each MIDI note and its current assignment. In **Kits**, select a pad to audition, clear, or move it. Moving to an occupied pad swaps the two samples. **Create kit** builds an RS5K track from the assigned pads.
-
-The **General MIDI** switch in **Instruments** and **Kits** shows the standard drum names on notes 35–81. The compact layout covers notes 36–51. Switching layouts preserves existing assignments.
-
-In **Instruments**, SampleLib's `kit` candidates appear as **One-shot bank**. These are unpitched one-shots grouped by library folder. Choose **Load kit into pads** to open a bank in **Kits**, or **Replace pads** to replace an existing draft. With General MIDI enabled, the extension suggests drum positions from sample names and SampleLib's instrument metadata. Unknown sounds and extra samples for an occupied GM note appear under **Assign unplaced**. Select a pad to assign one manually. With General MIDI off, loading uses the CLI's sequential mapping.
-
-A single sample with a known root is spread across a limited range (up to 24 semitones in either direction); a single unknown-root sample can be triggered at MIDI 60 without pitch shifting. Instrument candidates use dry-run WAV mappings rather than converting patch files. A kit uses explicit note assignments with no pitch shift. Each region becomes a native RS5K FX on a new track, inside one undo block, and errors roll back the new track. The track is armed with input monitoring enabled for all MIDI inputs and channels. Its FX windows stay closed.
-
-This is intentionally a quick sketch instrument, not a replacement for SFZ or MSoundFactory. Round-robin, loops and overlapping layers are rejected. Simple disjoint velocity regions are supported. The REAPER 7.86 test covers pitch, note and velocity boundaries, MIDI pass-through, and note-off behavior. No audition tempo-sync, automatic drum classification, similarity, sample export, or saved kits yet.
-
-## Source layout
-
-- `src/Core.*`: process runner and CLI JSON adapter, sample/region/kit models and mapping validation.
-- `src/Browser.*`: the three pages, background CLI worker, layout and interaction.
-- `src/Theme.*`: palette, fonts, look-and-feel, icons.
-- `src/Widgets.*`: waveform, pad grid, key map, unplaced tray and list model helpers.
-- `preview/`: standalone preview app and stub host.
-- `src/Host.*`: thin REAPER API adapter and native preview/instrument actions.
-- `src/ReaperApi.h`: selected API imports.
-- `src/Extension_mac.mm`: entry point, REAPER action registration, Mac SWELL/JUCE window management.
-- `tests/CoreTests.cpp`: independent CLI, JSON and mapping tests.
-- `docs/ROADMAP.md`: staged development; `docs/TESTING.md`: first Mac host checks.
-
-## Verification performed
-
-The arm64 extension builds and links on macOS, and the standalone core tests pass. An isolated REAPER 7.86 instance exercised native floating and docked windows, search and discovery through the separate SampleLib CLI, and creation and offline rendering of RS5K tracks. See [the macOS test record](docs/TESTING.md) for the cases exercised and the remaining manual checks.
-
-References: [REAPER SDK](https://github.com/justinfrankel/reaper-sdk), [WDL](https://github.com/justinfrankel/WDL), [REAPER API](https://www.reaper.fm/sdk/reascript/reascripthelp.html), [ReaEffects guide](https://www.reaper.fm/userguide/REAPEREffectsGuide2021.pdf), [JUCE](https://github.com/juce-framework/JUCE).
+See [docs/TESTING.md](docs/TESTING.md) for what has been checked in REAPER, and
+[docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.

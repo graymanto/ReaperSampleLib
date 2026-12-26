@@ -1,6 +1,55 @@
-# First host test: macOS
+# Testing in REAPER
 
-## macOS test record
+## Slicing, similar sounds and patterns (REAPER 7.86, arm64, December 2026)
+
+Tested in a disposable project against the real catalogue, with SampleLib at its working tree after `9c03ff1`:
+
+- A ReaScript probe listed RS5K's parameters. 13 and 14 are **Sample start offset** and **Sample end offset**, as fractions 0–1 of the sample's length. `CreateNewMIDIItemInProj` and the `MIDI_*` note functions are available.
+- **Slicing "HL USH2 TOP LOOP 125 023" (Every slice, folder export):** 36 hats gave a folder, a MIDI track and 36 pad tracks. Slice 2 had start 0.03101 and end 0.06226, matching 0.240 s and 0.482 s of 7.742 s. The MIDI item at the edit cursor held 36 notes named "… kit pattern", on the beats SampleLib reported (0, 0.50, 1.004, …). Edit › Undo removed every track and the item in one step.
+- **Slicing "STCR2 90DH 124 Drum Loop 01 Connect Full" (Kit, one-track export):** one track held an FX container with six RS5Ks named by slice and kind ("16 Kick · …"), on GM notes 35, 36, 37, 38, 40 and 42, each with its own offsets. The 34-note pattern played only those six notes.
+- **Similar in Browse:** this was checked in the preview app against the real catalogue. "HE Kick 01 E" listed 100 one-shots, kicks first, from 84% down. Vary on a random kit kept each pad's instrument.
+- **Not yet checked by ear in REAPER:** slice audition stopping at the slice's end, and the favourite and saved-search menus.
+
+## Notes by ear, reference tones and the Sounds layout (not yet run in REAPER)
+
+On "XRC 140 D Santoor Gtr 1" every slice YIN measured had been D2: a D4 drone and an F#4
+melody repeat together at D2's period. With the spectrum check the slices read D4, F#4, E5
+and A4, matching their strongest partials; a smoke test (a louder F#4 over a D4 drone) fails
+with YIN alone and passes now. Bass loops are unchanged. Sounds on "XRC 125 Tabla Perc 1"
+gave 9 pads from C2, rendered in the preview app with the slider and pad names. Core tests
+cover setting, clearing and restoring a note by ear (and moving keys in Notes), notes kept
+across re-slicing, named pads that move and swap, a free note for a new pad, and the
+reference tone file. Still to check in REAPER: T, ↑ ↓ and the tone playing through the
+preview, the note menu, naming a pad in the dialog, and pad names on RS5K and tracks.
+
+## Tonal slicing, the Notes layout and slice envelopes (not yet run in REAPER)
+
+SampleLib's smoke tests slice a synthetic melody (A3 C4 E4 A3) to pitches 57, 60, 64 and 57,
+and check the notes layout and that a drum loop stays drums. On the real catalogue the
+"Oddy Bass D#min" loop came out as D#2, F#2, G2 and G#2 notes; chord loops (brass stabs,
+harmonium) have no clear pitch per slice and are still tonal through their catalogued sound.
+Core tests cover stopping a slice short, fades kept within the slice and carried across
+re-slicing, key ranges split halfway between notes, per-note tuning, and one slice as an
+instrument. The preview app rendered the Notes layout with note names, the note strip and
+the envelope handles. Still to check in REAPER:
+
+- dragging the stop tab and fade dots, and hearing the fades in the preview;
+- that RS5K's **Release** shapes the end of a slice that plays to its sample end
+  offset with note-offs ignored (kit pads). RS5K may apply Release only on note-off;
+  if so the slice still stops at its end offset with RS5K's own short fade;
+- **Attack**, **Release** and **Pitch adjust** being set by their displayed values (ms and
+  semitones), and a Notes instrument playing in tune across its key ranges;
+- Make an instrument track from a slice.
+
+## Choosing kit slices, zoom and preview fades (not yet run in REAPER)
+
+Core tests cover assigning a slice to a pad, moving and removing pads, leaving slices out of
+the pattern, and keeping choices when the loop is sliced again. The preview app rendered the
+pad tags, the pad strip and zoom down to single samples. Still to check in REAPER: the right-click
+menus, Return, the pad strip's alternatives menu, and that a slice preview now fades out instead
+of clicking.
+
+## First host test (REAPER 7.86, arm64)
 
 Tested an arm64 Release build with REAPER 7.86 arm64 and the separate SampleLib checkout at `089a5ed`. Host tests used an alternate REAPER resource directory, a disposable catalogue, and generated WAVs.
 

@@ -40,4 +40,13 @@
 #define REAPERAPI_WANT_GetExtState
 #define REAPERAPI_WANT_SetExtState
 #define REAPERAPI_WANT_ShowConsoleMsg
+#define REAPERAPI_WANT_GetCursorPosition
+#define REAPERAPI_WANT_TimeMap2_timeToQN
+#define REAPERAPI_WANT_CreateNewMIDIItemInProj
+#define REAPERAPI_WANT_GetActiveTake
+#define REAPERAPI_WANT_MIDI_GetPPQPosFromProjQN
+#define REAPERAPI_WANT_MIDI_GetPPQPosFromProjTime
+#define REAPERAPI_WANT_MIDI_InsertNote
+#define REAPERAPI_WANT_MIDI_Sort
+#define REAPERAPI_WANT_GetSetMediaItemTakeInfo_String
 #include "reaper_plugin_functions.h"

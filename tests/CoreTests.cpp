@@ -57,6 +57,155 @@ int main(){
         auto candidatesWithNotes=parseCandidates(nlohmann::json::array({{{"id","p"},{"name","Pads"},{"layout","pads"},{"notes",{"x"}},{"samples",nlohmann::json::array({item})},{"patches",nlohmann::json::array({item})}}}).dump());
         check(candidatesWithNotes[0].layout=="pads"&&candidatesWithNotes[0].notes.size()==1,"candidate layout and notes");
         raw["regions"][0]["sequence"]=nullptr;raw["regions"][0]["loopStart"]=1;rejects([&]{parsePlan(raw.dump(),"loop",false);});
+        // Favourites and detected values.
+        auto marked=item;marked["favourite"]=true;marked["detected"]={"bpm"};
+        auto one=parseSample(marked.dump());
+        check(one.favourite&&one.detectedBpm&&!one.detectedKey,"favourite and detected tempo");
+        // Slices: pads play their part of the file; a pattern replays the loop in beats.
+        auto sliced=nlohmann::json{{"id","loop"},{"name","Beat"},{"file",file.string()},{"duration",4.0},{"bpm",120},{"beats",8},
+            {"mode","transients"},{"layout","kit"},{"truncated",false},{"slices",nlohmann::json::array({
+                {{"index",0},{"start",0.0},{"end",0.5},{"beat",0.0},{"kind","kick"},{"note",36},{"plays",36},{"level",0}},
+                {{"index",1},{"start",0.5},{"end",1.0},{"beat",1.0},{"kind","snare"},{"note",38},{"plays",38},{"level",-1}},
+                {{"index",2},{"start",1.0},{"end",4.0},{"beat",2.0},{"kind","kick"},{"note",nullptr},{"plays",36},{"level",-2}}})}};
+        auto slicing=parseSlicing(sliced.dump());
+        check(slicing.slices.size()==3&&slicing.bpm==120&&!slicing.slices[2].note&&slicing.slices[2].plays==36,"parse slices");
+        auto sliceKit=makeSliceKit(slicing,"Beat kit",true);
+        check(sliceKit.regions.size()==2&&sliceKit.kit,"only slices on pads become regions");
+        check(sliceKit.regions[1].start==0.125&&sliceKit.regions[1].end==0.25&&sliceKit.regions[1].low==38,"slice bounds as fractions of the file");
+        check(sliceKit.patternInBeats&&sliceKit.patternLength==8&&sliceKit.pattern.size()==3,"pattern in beats");
+        check(sliceKit.pattern[2].note==36&&sliceKit.pattern[2].at==2&&sliceKit.pattern[2].length==6,"a slice off the pads plays its kind's pad");
+        check(makeSliceKit(slicing,"Beat kit",false).pattern.empty(),"pattern only on request");
+        auto timed=sliced;timed["bpm"]=nullptr;timed["beats"]=nullptr;for(auto& x:timed["slices"])x["beat"]=nullptr;
+        auto seconds=makeSliceKit(parseSlicing(timed.dump()),"Beat",true);
+        check(!seconds.patternInBeats&&seconds.patternLength==4&&seconds.pattern[1].at==0.5,"pattern in seconds without a tempo");
+        auto piece=sliceSample(rows[0],slicing,slicing.slices[1]);
+        check(piece.sliceStart==0.5&&piece.sliceEnd==1.0&&piece.duration==4.0&&piece.instrument=="snare"&&piece.id!=rows[0].id,"slice as a sample");
+        check(piece.name.rfind("2 Snare",0)==0&&sliceKit.regions[1].label.rfind("2 Snare",0)==0,"slices are named by number and kind");
+        // Choosing the kit's slices by hand.
+        {
+            auto kit=slicing;  // pads: slice 0 on 36, slice 1 on 38; slice 2 plays 36
+            assignSlice(kit,2,36);
+            check(kit.slices[2].note==36&&!kit.slices[0].note&&kit.slices[0].plays==36,"a slice takes over a pad; the old one plays it");
+            {auto regions=makeSliceKit(kit,"K",false).regions;
+            check(std::any_of(regions.begin(),regions.end(),[](auto& r){return r.low==36&&r.start==0.25;}),"the pad plays the chosen slice");}
+            assignSlice(kit,2,39);
+            check(kit.slices[2].note==39&&kit.slices[0].note==36,"moving a pad's slice hands its pad to a slice that played it");
+            assignSlice(kit,1,40);removePad(kit,40);
+            check(!kit.slices[1].note&&kit.slices[1].plays==-1,"removing a pad leaves its slices out");
+            playSliceWith(kit,1,36);
+            check(kit.slices[1].plays==36,"a slice can play another pad");
+            rejects([&]{playSliceWith(kit,1,50);});
+            rejects([&]{playSliceWith(kit,0,-1);});
+            playSliceWith(kit,1,-1);
+            auto pattern=makeSliceKit(kit,"K",true).pattern;
+            check(pattern.size()==2&&std::none_of(pattern.begin(),pattern.end(),[](auto& n){return n.note==40;}),"left-out slices are not in the pattern");
+            check(slicesEdited(kit),"edits are noticed");
+            // Sliced again with one cut moved: the slices that kept their start keep their pads.
+            auto fresh=slicing;fresh.slices[1].start=0.51;
+            carryEdits(fresh,kit);
+            check(fresh.slices[2].note==39&&fresh.slices[0].note==36&&!fresh.slices[1].note&&fresh.slices[1].plays==-1,"edits survive slicing again");
+            auto other=slicing;other.layout="order";carryEdits(other,kit);
+            check(!slicesEdited(other),"edits stay with their layout");
+            restoreSlice(kit,1);
+            check(kit.slices[1].note==38,"put back SampleLib's choice");
+            restoreSlices(kit);
+            check(!slicesEdited(kit),"reset all");
+        }
+        // Stopping a slice short and its fades: kept within the slice, used by pads and previews,
+        // and kept when the loop is sliced again.
+        {
+            auto shapedKit=slicing;
+            check(!shaped(shapedKit.slices[1])&&shapedKit.slices[1].stop==1.0&&shapedKit.slices[1].attack==sliceAttack,"slices start unshaped");
+            shapeSlice(shapedKit,1,0.8,0.01,0.05);
+            check(shaped(shapedKit.slices[1])&&shapedKit.slices[1].stop==0.8&&shapedKit.slices[2].start==1.0,"stopping short leaves the next slice alone");
+            shapeSlice(shapedKit,1,2.0,0.5,0.5);
+            check(shapedKit.slices[1].stop==1.0&&shapedKit.slices[1].attack==0.5&&shapedKit.slices[1].fade==0.0,"stop and fades stay within the slice");
+            shapeSlice(shapedKit,1,0.75,0.01,0.05);
+            Sample loop;loop.file=file.string();loop.name="Beat";loop.id="loop";
+            auto piece=sliceSample(loop,shapedKit,shapedKit.slices[1]);
+            check(piece.sliceEnd==0.75&&piece.attack==0.01&&piece.fade==0.05,"a slice sample stops and fades as shaped");
+            auto region=makeSliceKit(shapedKit,"K",false).regions[1];
+            check(region.end==0.75/4&&region.attack==0.01&&region.release==0.05&&region.tune==0,"the sampler stops and fades as shaped");
+            auto fresh=slicing;fresh.slices[2].start=1.2;
+            carryShapes(fresh,shapedKit);
+            check(fresh.slices[1].stop==0.75&&fresh.slices[1].fade==0.05,"shapes survive slicing again");
+            auto shorter=slicing;shorter.slices[1].end=0.7;shorter.slices[2].start=0.7;
+            carryShapes(shorter,shapedKit);
+            check(shorter.slices[1].stop==0.7,"a stop past the new end moves to it");
+        }
+        // A tonal loop: notes with their pitch, on their own keys as an instrument.
+        {
+            auto melody=sliced;melody["layout"]="notes";melody["tonal"]=true;
+            melody["slices"]=nlohmann::json::array({
+                {{"index",0},{"start",0.0},{"end",0.5},{"beat",0.0},{"kind","note"},{"note",57},{"plays",57},{"level",0},{"hz",222.0},{"pitch",57}},
+                {{"index",1},{"start",0.5},{"end",1.0},{"beat",1.0},{"kind","note"},{"note",64},{"plays",64},{"level",0},{"hz",329.63},{"pitch",64}},
+                {{"index",2},{"start",1.0},{"end",2.0},{"beat",2.0},{"kind","other"},{"note",nullptr},{"plays",-1},{"level",0}},
+                {{"index",3},{"start",2.0},{"end",4.0},{"beat",4.0},{"kind","note"},{"note",nullptr},{"plays",57},{"level",0},{"hz",220.0},{"pitch",57}}});
+            auto notes=parseSlicing(melody.dump());
+            check(notes.tonal&&notes.slices[0].pitch==57&&*notes.slices[0].hz==222.0&&!notes.slices[2].pitch,"parse pitches");
+            check(sliceLabel(notes.slices[1])=="2 E4"&&sliceLabel(notes.slices[2])=="3 Other","notes are named by pitch");
+            check(std::abs(sliceTune(notes.slices[0])+0.1566)<0.001&&sliceTune(notes.slices[2])==0,"tuned to the nearest note");
+            auto plan=makeSliceKit(notes,"Melody",true);
+            check(!plan.kit&&plan.regions.size()==2,"notes are an instrument");
+            check(plan.regions[0].root==57&&plan.regions[0].low==33&&plan.regions[0].high==60
+                  &&plan.regions[1].root==64&&plan.regions[1].low==61&&plan.regions[1].high==88,"keys split halfway between notes");
+            check(plan.regions[0].tune==sliceTune(notes.slices[0]),"each note is tuned");
+            check(plan.pattern.size()==3&&plan.pattern[2].note==57&&plan.pattern[2].length==4,"the melody's notes last as long as their slices");
+            assignSlice(notes,1,62);
+            check(makeSliceKit(notes,"M",false).regions[1].tune==0,"a note moved to another key plays as it is");
+            auto single=makeSliceInstrument(notes,1,"One");
+            check(single.regions.size()==1&&single.regions[0].root==64&&single.regions[0].low==40&&single.regions[0].high==88&&!single.kit,"one slice across the keys");
+            check(makeSliceInstrument(notes,2,"Other").regions[0].root==60,"no clear pitch plays from C4");
+            Sample loop;loop.file=file.string();loop.name="Melody";loop.id="loop";loop.instrument="bass";
+            auto note=sliceSample(loop,notes,notes.slices[0]);
+            check(note.instrument=="bass"&&note.note==57,"a note keeps its loop's sound and its pitch");
+            // A note chosen by ear: played as it is, on its own key, and back again.
+            auto byEar=parseSlicing(melody.dump());
+            setPitch(byEar,1,66);
+            check(byEar.slices[1].pitch==66&&byEar.slices[1].pitchSet&&byEar.slices[1].note==66&&sliceTune(byEar.slices[1])==0,"a note by ear moves to its key untuned");
+            setPitch(byEar,0,66);
+            check(!byEar.slices[0].note&&byEar.slices[0].plays==66&&byEar.slices[3].note==57,"a note onto a key already there plays it; its old key passes on");
+            restorePitch(byEar,0);
+            check(byEar.slices[0].pitch==57&&!byEar.slices[0].pitchSet&&byEar.slices[0].plays==57&&sliceTune(byEar.slices[0])!=0,"back to the detected note");
+            setPitch(byEar,2,64);
+            check(byEar.slices[2].kind=="note"&&byEar.slices[2].note==64,"a slice with no clear pitch can be given one");
+            setPitch(byEar,1,std::nullopt);
+            check(byEar.slices[1].kind=="other"&&!byEar.slices[1].note&&byEar.slices[1].plays==-1,"no note leaves the keys");
+            auto again=parseSlicing(melody.dump());
+            carryShapes(again,byEar);
+            check(again.slices[2].pitch==64&&again.slices[2].note==64&&!again.slices[1].pitch,"notes by ear survive slicing again");
+        }
+        // Named pads that move; a free note for a new one; a reference tone.
+        {
+            auto pads=slicing;pads.layout="sounds";  // slice 0 on 36, slice 1 on 38, slice 2 plays 36
+            namePad(pads,36,"Dha");
+            check(slicesEdited(pads)&&freeNote(pads)==37&&freeNote(pads,38)==39,"names and free notes");
+            Sample loop;loop.file=file.string();loop.name="Tabla";loop.id="loop";
+            check(sliceSample(loop,pads,pads.slices[0]).name=="Dha \xc2\xb7 Tabla","a named pad is called by its name");
+            movePad(pads,36,38);
+            check(pads.slices[0].note==38&&pads.slices[1].note==36&&pads.slices[2].plays==38&&pads.names.at(38)=="Dha"&&!pads.names.contains(36),"moving a pad swaps it with the one there, name and all");
+            assignSlice(pads,2,freeNote(pads));
+            check(pads.slices[2].note==37,"a slice gets its own pad");
+            auto fresh=slicing;fresh.layout="sounds";
+            carryEdits(fresh,pads);
+            check(fresh.names.at(38)=="Dha","names survive slicing again");
+            namePad(pads,38,"");check(!pads.names.contains(38),"an empty name clears it");
+            auto tone=referenceTone(69);
+            std::ifstream wav(tone,std::ios::binary);std::string head(12,'\0');wav.read(head.data(),12);
+            check(head.substr(0,4)=="RIFF"&&head.substr(8,4)=="WAVE"&&std::filesystem::file_size(tone)==44+44100*3/2*2&&referenceTone(69)==tone,"reference tone");
+            rejects([&]{referenceTone(128);});
+        }
+        auto bad=sliced;bad["slices"][0]["end"]=0.0;rejects([&]{parseSlicing(bad.dump());});
+        Plan wrong=sliceKit;wrong.regions[0].end=1.5;rejects([&]{validatePlan(wrong);});
+        // Similar sounds, analysis progress and saved searches.
+        auto similar=parseSimilar(nlohmann::json::array({{{"id","seed"},{"name","Kick"},{"error",nullptr},{"matches",nlohmann::json::array({{{"sample",item},{"similarity",0.8},{"distance",1.2}}})}},
+            {{"id","off"},{"name","Gone"},{"error","not on this machine"},{"matches",nlohmann::json::array()}}}).dump());
+        check(similar.size()==2&&similar[0].matches[0].similarity==0.8&&similar[0].matches[0].sample.name=="Flute"&&similar[1].error=="not on this machine","similar results");
+        auto progress=parseAnalysis(R"({"analysed":200,"failed":1,"remaining":40,"offline":3,"total":244})");
+        check(progress.analysed==200&&progress.remaining==40&&progress.total==244,"analysis progress");
+        auto saved=parseSaved(R"([{"name":"Dark kicks","query":"kick dark"}])");
+        check(saved.size()==1&&saved[0].query=="kick dark","saved searches");
+        check(parseFacets(R"({"favourite":[{"label":"Favourites","token":"fav:yes","count":2}]})").front().group=="favourite","favourite facet");
         std::atomic_bool cancel{false};
         auto proc=runProcess({"/bin/sh","-c","printf '%s' \"$1\"; printf diagnostic >&2","script","a ; \"quote\""},cancel);
         check(proc.exitCode==0&&proc.output=="a ; \"quote\""&&proc.error=="diagnostic","argument safety and separate streams");

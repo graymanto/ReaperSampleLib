@@ -1,5 +1,6 @@
 #pragma once
 #include "Host.h"
+#include "SlicePage.h"
 #include "Theme.h"
 #include "Widgets.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -28,7 +29,7 @@ public:
     void stopPreview();
     void setDocked(bool);
     void applySettings(const juce::String& executable, const juce::String& home);
-    enum class Page { browse, instruments, kits, jam };
+    enum class Page { browse, instruments, kits, jam, slice };
     void showPage(Page p) { changePage(p); }
     // Random kit from one pack (or the search results) and a jam from the loop filters.
     void suggestKit(bool fromSearch = false);
@@ -38,14 +39,24 @@ public:
         if (page == Page::jam) {setJamSide(name == "folders" ? JamSide::folders : JamSide::loops);return;}
         setSide(name == "folders" ? Side::folders : name == "unplaced" ? Side::unplaced : Side::samples);
     }
+    // For the preview app: "similar" or "slice" on the first result, or "vary" the kit.
+    void actOnFirst(const juce::String& action) {
+        if (action == "vary") {varyKit();return;}
+        if (samples.empty()) return;
+        if (action == "similar") findSimilar(samples.front());
+        if (action == "slice") sliceLoop(samples.front());
+    }
     void typeInSearch(const juce::String& text) { query.grabKeyboardFocus();query.moveCaretToEnd();query.insertTextAtCaret(text); }
 private:
     // Channels let a mapping preview run without cancelling a search, and vice versa.
-    enum class Task { search, discover, mapping, build, loadKit, kitFolders, kitRandom, jam, kitTree, facets };
+    enum class Task { search, discover, mapping, build, loadKit, kitFolders, kitRandom, jam, kitTree, facets,
+                      slice, similar, padSimilar, analyze, saved, favourite };
     struct Work { Task task; unsigned generation; Configuration cfg; std::vector<std::string> args; std::string name, candidate; bool kit = false; std::vector<Sample> kitSamples; };
     struct Reply { Work work; std::vector<Sample> samples; std::vector<Candidate> candidates; std::optional<Plan> plan; Pool pool;
-                   std::vector<KitFolder> folders; std::vector<Facet> facets; std::string error; };
-    static constexpr int channels = 7;
+                   std::vector<KitFolder> folders; std::vector<Facet> facets; std::string error;
+                   std::optional<Slicing> slicing; std::vector<Similar> similar; AnalysisStatus analysis;
+                   std::vector<SavedSearch> saved; std::optional<Sample> one; };
+    static constexpr int channels = 12;
     static int channel(Task t) {
         switch (t) {
         case Task::search: case Task::discover: return 0;
@@ -54,6 +65,12 @@ private:
         case Task::kitFolders: return 3;
         case Task::kitTree: return 5;
         case Task::facets: return 6;
+        case Task::slice: return 7;
+        case Task::similar: return 0;  // its results replace the search's
+        case Task::padSimilar: return 8;
+        case Task::analyze: return 9;
+        case Task::saved: return 10;
+        case Task::favourite: return 11;
         default: return 4;
         }
     }
@@ -66,7 +83,7 @@ private:
     bool docked = false;
 
     // Header
-    juce::TextButton browseTab{"Browse"}, instrumentsTab{"Instruments"}, kitsTab{"Kits"}, jamTab{"Jam"};
+    juce::TextButton browseTab{"Browse"}, instrumentsTab{"Instruments"}, kitsTab{"Kits"}, jamTab{"Jam"}, sliceTab{"Slice"};
     ui::IconButton dockButton{"Float window", ui::Icon::undock}, settingsButton{"Settings", ui::Icon::gear};
     // Search
     juce::TextEditor query;
@@ -78,7 +95,12 @@ private:
     std::vector<Facet> facets, tagMatches;
     std::string facetsKey;
     juce::Range<int> tagRange;
-    juce::TextButton localChip{"Local only"}, allChip{"All"}, oneShotChip{"One-shots"}, loopChip{"Loops"}, soundChip{"Any sound"};
+    juce::TextButton localChip{"Local only"}, allChip{"All"}, oneShotChip{"One-shots"}, loopChip{"Loops"}, soundChip{"Any sound"},
+        savedChip{"Saved"}, similarChip;
+    std::vector<SavedSearch> savedSearches;
+    // "Find similar": the results are the sounds closest to this sample, with how close each is.
+    std::optional<Sample> similarTo;
+    std::map<std::string, double> similarity;
     std::string typeFilter, soundFilter;
     // Browse
     juce::TableListBox table;
@@ -86,6 +108,7 @@ private:
     ui::IconButton playButton{"Preview (Space)", ui::Icon::play, true};
     juce::TextButton loopToggle{"Loop"}, autoToggle{"Auto-play"};
     juce::Slider volume;
+    juce::TextButton similarButton{"Similar"}, sliceButton{"Slice"};
     juce::TextButton addPadButton{"Add to pad"}, buildButton{"Build RS5K"}, insertButton{"Insert on track"};
     // Instruments
     juce::ListBox candidateList, regionList;
@@ -129,6 +152,15 @@ private:
     std::vector<int> jamRows;  // search results shown in the loop list, after the key filter
     juce::ListBox jamList;
     ui::ListModel jamListModel;
+    // Slice: loops from the search beside the slicer.
+    juce::ListBox sliceList;
+    ui::ListModel sliceListModel;
+    std::unique_ptr<SlicePage> slicer;
+    // Similar sounds per sample, for "Similar sound" on pads: each use takes the next one.
+    std::map<std::string, std::pair<std::vector<Sample>, size_t>> padMatches;
+    std::string effectiveQuery() const;  // the words with the type and sound chips, as a search
+    bool analysisStarted = false;
+    int analysisDone = 0;
 
     juce::AudioFormatManager formats;
     juce::AudioThumbnailCache thumbnailCache{64};
@@ -181,6 +213,18 @@ private:
     void deliver();
     void handle(Reply&);
     void searchNow(bool force = false);
+    // Similar sounds, sliced loops, favourites and saved searches.
+    void findSimilar(const Sample&);
+    void clearSimilar();
+    void startAnalysis();
+    void similarForPad(bool jamPad, int index);
+    void varyKit();
+    void applyPadMatch(const std::string& target);  // "kit:N", "jam:N" or "vary"
+    void sliceLoop(const Sample&);
+    void toggleFavourite(const Sample&);
+    void showSavedMenu();
+    void saveSearch();
+    bool padSimilarAllowed(const std::optional<Sample>&) const;
     void changePage(Page);
     void setStatus(const juce::String&, bool error = false);
     bool narrow() const { return getWidth() < 640; }

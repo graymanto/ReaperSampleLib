@@ -98,6 +98,84 @@ private:
     bool dragStarted = false;
 };
 
+// A loop's waveform cut into slices. Click a slice to hear it, drag a line to move a cut,
+// double-click to add one, Alt-click a line (or drag it out of the view) to remove it. The
+// selected slice shows its envelope: drag the tab at its end to stop it short without moving the
+// next cut, and the dots at the top to change its fade in and fade out (double-click resets one).
+class SliceView final : public juce::Component {
+public:
+    // pad: the pad this slice is the sound of ("36 Kick"), else what it plays ("→ 36"), else empty
+    // when it is left out. focus: it plays the pad picked in the pad strip. stop, attack, fade: where
+    // it stops sounding and its fades, in seconds (stop at end when not cut short).
+    struct Part {
+        double start, end;
+        juce::String label, pad;
+        juce::Colour colour;
+        bool onPad, silent = false, focus = false;
+        double stop = -1, attack = 0, fade = 0;
+    };
+    SliceView(juce::AudioFormatManager&, juce::AudioThumbnailCache&);
+    void setFile(const std::string& file, double duration, const juce::String& emptyMessage);
+    void setParts(std::vector<Part>);
+    void setSelected(int index) { selected = index; repaint(); }
+    void setPosition(double seconds);
+    void setBusy(bool b) { busy = b; repaint(); }
+    int getSelected() const { return selected; }
+    // Zoom: factor > 1 in, < 1 out, around a time (the middle of the view when negative).
+    void zoom(double factor, double around = -1);
+    void showAll();
+    void reveal(int index);  // scroll so a slice is in view, zooming out if it does not fit
+    void zoomTo(int index);  // fit the view around one slice
+    bool zoomed() const { return span < duration - 1e-9; }
+    std::function<void(int)> onSelect;                        // a slice clicked: select and hear it
+    std::function<void(int)> onMenu;                          // a slice right-clicked
+    std::function<void(std::vector<double>)> onCutsChanged;   // the slice starts after an edit
+    // A slice's stop or fades dragged, or one reset by a double-click (stop, attack, fade in seconds).
+    std::function<void(int, double stop, double attack, double fade)> onShape;
+    void paint(juce::Graphics&) override;
+    void resized() override { columns.clear(); }
+    void mouseMove(const juce::MouseEvent&) override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override;
+    void mouseDoubleClick(const juce::MouseEvent&) override;
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseMagnify(const juce::MouseEvent&, float scale) override;
+private:
+    juce::Rectangle<float> waveArea() const;
+    juce::Rectangle<float> scrollArea() const;
+    float xOf(double seconds) const;
+    double timeAt(float x) const;
+    void setView(double start, double length);
+    int cutNear(float x) const;  // index of the slice whose start line is under x (never the first)
+    enum class Grip { none, attack, fade, stop };
+    Grip gripAt(juce::Point<float>) const;  // a handle of the selected slice's envelope under the pointer
+    juce::Point<float> gripPoint(Grip) const;
+    // Fade handles need room: on a narrow slice only the stop tab shows (Z zooms to the slice).
+    bool fadesShown() const {
+        if (selected < 0 || selected >= (int)parts.size()) return false;
+        const auto& p = parts[(size_t)selected];
+        return xOf(stopOf(p)) - xOf(p.start) >= 44.f;
+    }
+    double stopOf(const Part& p) const { return p.stop > p.start ? std::min(p.stop, p.end) : p.end; }
+    float gainAt(const Part&, double t) const;  // the envelope's level at t
+    int partAt(float x) const;
+    std::vector<double> cuts() const;
+    juce::AudioFormatManager& formats;
+    std::vector<float> samples;  // the file mixed to mono, for drawing at any zoom
+    double rate = 44100;
+    std::vector<std::pair<float, float>> columns;  // min and max per pixel for the current view
+    std::string file;
+    double duration = 0, position = -1, from = 0, span = 0;
+    std::vector<Part> parts;
+    juce::String message;
+    int selected = -1, dragging = -1;
+    double dragTime = 0, scrollGrab = -1;
+    Grip grip = Grip::none;
+    float gripOffset = 0;
+    bool dragOut = false, busy = false;
+};
+
 // Piano keyboard showing which notes an instrument mapping covers.
 class KeyMap final : public juce::Component {
 public:

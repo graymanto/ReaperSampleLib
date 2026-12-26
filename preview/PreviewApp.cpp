@@ -4,7 +4,8 @@
 //   --delay MS          wait before the snapshot (default 2500, lets the CLI answer)
 //   --page NAME         start on browse, instruments, kits or jam
 //   --query TEXT        search for TEXT first
-//   --then ACTION       suggest (a random kit) or generate (a jam) once the window is up
+//   --then ACTION       suggest (a random kit) or generate (a jam) once the window is up; similar or slice
+//                       the first search result; vary the kit's pads
 //   --side NAME         Kits sidebar: samples, folders or unplaced
 //   --type TEXT         type TEXT into the search box once the catalogue has answered
 #include "Browser.h"
@@ -39,12 +40,22 @@ public:
         if(page=="instruments")window->browser.showPage(sl::Browser::Page::instruments);
         if(page=="kits")window->browser.showPage(sl::Browser::Page::kits);
         if(page=="jam")window->browser.showPage(sl::Browser::Page::jam);
+        if(page=="slice")window->browser.showPage(sl::Browser::Page::slice);
         if(args.contains("--query"))window->browser.search(arg(args,"--query"));
         const auto then=arg(args,"--then");
         if(then=="suggest")window->browser.suggestKit();
         if(then=="generate")window->browser.generateJam();
+        // Once the search has answered: act on its first result.
+        if(then=="vary")window->browser.suggestKit();
+        if(then=="similar"||then=="slice"||then=="vary")
+            juce::Timer::callAfterDelay(then=="vary"?3000:1500,[this,then]{if(window)window->browser.actOnFirst(then);});
         if(args.contains("--side"))window->browser.showKitSide(arg(args,"--side"));
         if(args.contains("--type"))juce::Timer::callAfterDelay(1200,[this,text=arg(args,"--type")]{if(window)window->browser.typeInSearch(text);});
+        // A second page shown later, to check nothing from the first stays behind.
+        if(args.contains("--after"))juce::Timer::callAfterDelay(1000,[this,next=arg(args,"--after")]{
+            if(!window)return;
+            using P=sl::Browser::Page;
+            window->browser.showPage(next=="instruments"?P::instruments:next=="kits"?P::kits:next=="jam"?P::jam:next=="slice"?P::slice:P::browse);});
         snapshot=arg(args,"--snapshot");
         if(snapshot.isNotEmpty())startTimer(arg(args,"--delay","2500").getIntValue());
     }
