@@ -57,6 +57,8 @@ private:
     juce::String whatOf(const Slicing::Slice&) const;  // "Kick", or a note's name "C3"
     juce::Colour colourOf(const Slicing::Slice&) const;
     void makeInstrument(int index);
+    void makeChosen(bool byPitch);  // the slices chosen with ⌘-click as one instrument
+    void chosenChanged();
     // Each loop's slicing is kept as it was left, and reopened with the loop.
     std::string savedPath(const std::string& id);
     void save();

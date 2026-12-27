@@ -657,6 +657,69 @@ Plan makeSliceInstrument(const Slicing& slicing,int index,const std::string& nam
     const int root=slice.pitch.value_or(60);
     return sliceInstrument({{root,sliceSample(loop,slicing,slice)}},{slice.pitch&&slicing.tuned?sliceTune(slice):0.0},name);
 }
+Plan makeChosenInstrument(const Slicing& slicing,const std::vector<int>& indices,bool byPitch,const std::string& name,int firstNote) {
+    std::vector<int> chosen(indices);
+    std::sort(chosen.begin(),chosen.end());
+    chosen.erase(std::unique(chosen.begin(),chosen.end()),chosen.end());
+    if(chosen.empty())throw std::runtime_error("Choose the slices first");
+    for(int i:chosen)if(i<0||i>=(int)slicing.slices.size())throw std::runtime_error("No such slice");
+    Sample loop;loop.file=slicing.file;loop.name=slicing.name;loop.id=slicing.id;
+    auto tuneOf=[&](const Slicing::Slice& s){return slicing.tuned&&!s.pitchSet?sliceTune(s):0.0;};
+    if(!byPitch) {
+        if(firstNote<0||firstNote+(int)chosen.size()>128)throw std::runtime_error("Too many slices for the keys from "+std::to_string(firstNote));
+        Plan p{name,{},true};
+        int note=firstNote;
+        for(int i:chosen) {
+            const auto sample=sliceSample(loop,slicing,slicing.slices[(size_t)i]);
+            Region r{sample.file,note,note,note};
+            r.start=std::clamp(*sample.sliceStart/slicing.duration,0.0,1.0);
+            r.end=std::clamp(*sample.sliceEnd/slicing.duration,0.0,1.0);
+            r.label=sample.name;
+            shapeRegion(r,sample);
+            p.regions.push_back(r);++note;
+        }
+        validatePlan(p);return p;
+    }
+    std::map<int,std::vector<const Slicing::Slice*>> byNote;
+    for(int i:chosen) {
+        const auto& s=slicing.slices[(size_t)i];
+        if(!s.pitch)throw std::runtime_error("Slice "+std::to_string(i+1)+" has no note: give it one, or put the slices one per key");
+        byNote[*s.pitch].push_back(&s);
+    }
+    // One sample per note for the key ranges (the loudest take), then its takes as layers.
+    std::vector<std::pair<int,Sample>> pads;
+    std::vector<double> tunes;
+    for(auto& [note,takes]:byNote) {
+        std::stable_sort(takes.begin(),takes.end(),[](auto* a,auto* b){return a->level<b->level;});
+        if(takes.size()>8)takes.erase(takes.begin(),takes.end()-8);
+        pads.emplace_back(note,sliceSample(loop,slicing,*takes.back()));
+        tunes.push_back(tuneOf(*takes.back()));
+    }
+    auto plan=sliceInstrument(pads,tunes,name);
+    std::vector<Region> regions;
+    size_t i=0;
+    for(auto& [note,takes]:byNote) {
+        const auto& r=plan.regions[i++];
+        const int k=(int)takes.size();
+        if(k==1){regions.push_back(r);continue;}
+        for(int b=0;b<k;++b) {
+            auto layer=r;
+            const auto sample=sliceSample(loop,slicing,*takes[(size_t)b]);
+            layer.start=std::clamp(*sample.sliceStart/slicing.duration,0.0,1.0);
+            layer.end=std::clamp(*sample.sliceEnd/slicing.duration,0.0,1.0);
+            layer.label=sample.name;
+            layer.attack=-1;layer.release=-1;layer.decay=-1;layer.sustain=0;
+            shapeRegion(layer,sample);
+            layer.tune=tuneOf(*takes[(size_t)b]);
+            layer.lowVelocity=1+b*127/k;layer.highVelocity=(b+1)*127/k;
+            regions.push_back(layer);
+        }
+        plan.layers=true;
+    }
+    plan.regions=std::move(regions);
+    validatePlan(plan);
+    return plan;
+}
 Plan makeSliceKit(const Slicing& slicing,const std::string& name,bool pattern) {
     Sample loop;loop.file=slicing.file;loop.name=slicing.name;loop.id=slicing.id;
     std::vector<std::pair<int,Sample>> pads;

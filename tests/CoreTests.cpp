@@ -194,6 +194,31 @@ int main(){
             auto loose=makeSliceKit(untuned,"Loose",false);
             check(std::all_of(loose.regions.begin(),loose.regions.end(),[](auto& r){return r.tune==0;}),"untuned notes");
             check(makeSliceInstrument(untuned,0,"One").regions[0].tune==0,"an untuned single slice");
+            // Slices chosen by hand: by pitch, a repeated note as layers; or one per key in order.
+            {
+                auto chosen=parseSlicing(melody.dump());
+                chosen.slices[0].level=-6;chosen.slices[3].level=-20;
+                auto byPitch=makeChosenInstrument(chosen,{3,1,0},true,"Chosen");
+                check(!byPitch.kit&&byPitch.layers&&byPitch.regions.size()==3,"chosen by pitch: three regions, layered");
+                check(byPitch.regions[0].root==57&&byPitch.regions[0].low==33&&byPitch.regions[0].high==60
+                      &&byPitch.regions[0].start==2.0/4&&byPitch.regions[0].lowVelocity==1&&byPitch.regions[0].highVelocity==63
+                      &&byPitch.regions[1].start==0&&byPitch.regions[1].lowVelocity==64&&byPitch.regions[1].highVelocity==127
+                      &&byPitch.regions[1].low==33&&byPitch.regions[1].high==60,"the softer take of A3 below the louder");
+                check(byPitch.regions[2].root==64&&byPitch.regions[2].low==61&&byPitch.regions[2].lowVelocity==1&&byPitch.regions[2].highVelocity==127,"E4 on its own");
+                check(byPitch.regions[1].tune==sliceTune(chosen.slices[0])&&byPitch.regions[0].tune==0,"each take tuned to its note");
+                bool threw=false;try{makeChosenInstrument(chosen,{0,2},true,"X");}catch(const std::exception& e){threw=std::string(e.what()).find("Slice 3")!=std::string::npos;}
+                check(threw,"by pitch needs every slice to have a note");
+                auto inOrder=makeChosenInstrument(chosen,{2,0,2},false,"Order");
+                check(inOrder.kit&&inOrder.regions.size()==2&&inOrder.regions[0].root==36&&inOrder.regions[0].low==36&&inOrder.regions[0].high==36
+                      &&inOrder.regions[0].start==0&&inOrder.regions[1].root==37&&inOrder.regions[1].start==1.0/4&&inOrder.regions[1].tune==0,"one per key in loop order");
+                check(makeChosenInstrument(chosen,{0},false,"O",60).regions[0].root==60,"from another key");
+                threw=false;try{makeChosenInstrument(chosen,{},false,"X");}catch(const std::exception&){threw=true;}
+                check(threw,"nothing chosen");
+                threw=false;try{makeChosenInstrument(chosen,{0,1},false,"X",127);}catch(const std::exception&){threw=true;}
+                check(threw,"no keys left");
+                auto loose2=chosen;loose2.tuned=false;
+                check(makeChosenInstrument(loose2,{0,1},true,"L").regions[0].tune==0,"the tuning switch");
+            }
             // A note chosen by ear: played as it is, on its own key, and back again.
             auto byEar=parseSlicing(melody.dump());
             setPitch(byEar,1,66);

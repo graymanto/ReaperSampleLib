@@ -102,6 +102,7 @@ private:
 // double-click to add one, Alt-click a line (or drag it out of the view) to remove it. The
 // selected slice shows its envelope: drag the tab at its end to stop it short without moving the
 // next cut, and the dots at the top to change its fade in and fade out (double-click resets one).
+// ⌘-click chooses several slices (Shift-click a run of them), for one instrument made from them.
 class SliceView final : public juce::Component {
 public:
     // pad: the pad this slice is the sound of ("36 Kick"), else what it plays ("→ 36"), else empty
@@ -122,6 +123,9 @@ public:
     void setPosition(double seconds);
     void setBusy(bool b) { busy = b; repaint(); }
     int getSelected() const { return selected; }
+    const std::set<int>& getChosen() const { return chosen; }
+    void setChosen(std::set<int>);
+    std::function<void(const std::set<int>&)> onChosen;  // the slices chosen changed
     // Zoom: factor > 1 in, < 1 out, around a time (the middle of the view when negative).
     void zoom(double factor, double around = -1);
     void showAll();
@@ -172,6 +176,7 @@ private:
     std::vector<Part> parts;
     juce::String message;
     int selected = -1, dragging = -1;
+    std::set<int> chosen;
     double dragTime = 0, scrollGrab = -1;
     Grip grip = Grip::none;
     float gripOffset = 0;

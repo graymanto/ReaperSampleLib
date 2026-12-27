@@ -246,7 +246,7 @@ SliceView::SliceView(juce::AudioFormatManager& f, juce::AudioThumbnailCache&) : 
 void SliceView::setFile(const std::string& f, double length, const juce::String& emptyMessage) {
     message = emptyMessage;
     if (f != file) {
-        file = f;position = -1;selected = -1;samples.clear();
+        file = f;position = -1;selected = -1;samples.clear();chosen.clear();
         // Loops are short: read the whole file once (up to two minutes) so any zoom draws real samples.
         if (!file.empty())
             if (std::unique_ptr<juce::AudioFormatReader> reader{formats.createReaderFor(juce::File(text(file)))}) {
@@ -270,7 +270,15 @@ void SliceView::setFile(const std::string& f, double length, const juce::String&
     }
     repaint();
 }
+void SliceView::setChosen(std::set<int> c) {
+    std::erase_if(c, [&](int i) { return i < 0 || i >= (int)parts.size(); });
+    if (c == chosen) return;
+    chosen = std::move(c);repaint();
+    if (onChosen) onChosen(chosen);
+}
 void SliceView::setParts(std::vector<Part> p) {
+    // New cuts number the slices afresh: what was chosen no longer means the same slices.
+    if (p.size() != parts.size() && !chosen.empty()) {chosen.clear();if (onChosen) onChosen(chosen);}
     parts = std::move(p);
     if (selected >= (int)parts.size()) selected = parts.empty() ? -1 : (int)parts.size() - 1;
     dragging = -1;
@@ -454,6 +462,14 @@ void SliceView::paint(juce::Graphics& g) {
             }
         }
         g.setColour(ink.withAlpha(.08f));g.fillRect(wave.getX(), mid, wave.getWidth(), 1.f);
+        // Chosen slices: tinted, with a bar along the top of the waveform.
+        for (int i : chosen) {
+            if (i >= (int)parts.size()) continue;
+            const float x1 = std::max(wave.getX(), xOf(parts[(size_t)i].start)), x2 = std::min(wave.getRight(), xOf(parts[(size_t)i].end));
+            if (x2 <= x1) continue;
+            g.setColour(accent.withAlpha(.09f));g.fillRect(x1, wave.getY(), x2 - x1, wave.getHeight());
+            g.setColour(accent);g.fillRect(x1 + 1.f, wave.getY(), std::max(1.f, x2 - x1 - 2.f), 3.f);
+        }
         g.setFont(font(10.5f, true));
         for (int i = 0; i < (int)parts.size(); ++i) {
             const auto& p = parts[(size_t)i];
@@ -582,7 +598,23 @@ void SliceView::mouseDown(const juce::MouseEvent& e) {
         return;
     }
     if (cut > 0) {dragging = cut;dragTime = parts[(size_t)cut].start;dragOut = false;return;}
-    selected = partAt(e.position.x);repaint();
+    const int clicked = partAt(e.position.x);
+    // ⌘-click adds or removes a slice from those chosen (with the selected one, when starting);
+    // Shift-click chooses the run from the selected one; a plain click lets them go.
+    if (clicked >= 0 && (e.mods.isCommandDown() || e.mods.isShiftDown())) {
+        auto c = chosen;
+        if (e.mods.isShiftDown() && selected >= 0) {
+            for (int i = std::min(selected, clicked); i <= std::max(selected, clicked); ++i) c.insert(i);
+        } else {
+            if (c.empty() && selected >= 0 && selected != clicked) c.insert(selected);
+            if (!c.erase(clicked)) c.insert(clicked);
+        }
+        selected = clicked;
+        setChosen(c);
+    } else if (!chosen.empty()) {
+        setChosen({});
+    }
+    selected = clicked;repaint();
     if (onSelect) onSelect(selected);
 }
 void SliceView::mouseDrag(const juce::MouseEvent& e) {

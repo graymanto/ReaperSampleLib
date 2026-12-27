@@ -10,6 +10,17 @@ Tested in a disposable project against the real catalogue, with SampleLib at its
 - **Similar in Browse:** this was checked in the preview app against the real catalogue. "HE Kick 01 E" listed 100 one-shots, kicks first, from 84% down. Vary on a random kit kept each pad's instrument.
 - **Not yet checked by ear in REAPER:** slice audition stopping at the slice's end, and the favourite and saved-search menus.
 
+## Slices chosen by hand (not yet run in REAPER)
+
+Tested without REAPER: by pitch (key ranges as in Notes, a repeated note as velocity layers with
+the softer take lower, each take tuned, the tuning switch, refused when a slice has no note) and
+one per key (consecutive keys in loop order, untuned, refused past key 127), in the core tests.
+Chosen slices were rendered in the preview app.
+
+To check in REAPER: ⌘-click and Shift-click choose slices (a plain click lets them go, new cuts
+clear them); right-click › by pitch makes one track whose soft and hard hits on a repeated note
+play different takes; one per key plays the chops from C2 up.
+
 ## Copies, slicing extras and the Map (not yet run in REAPER)
 
 Tested without REAPER: SampleLib's `copy` and `origin` (copied, reused when the audio is the

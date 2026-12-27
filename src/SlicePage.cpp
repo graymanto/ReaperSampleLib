@@ -56,6 +56,7 @@ SlicePage::SlicePage(Host& h, juce::AudioFormatManager& f, juce::AudioThumbnailC
     addAndMakeVisible(view);
     view.onSelect = [this](int i) { play(i);repaint(); };
     view.onMenu = [this](int i) { showSliceMenu(i); };
+    view.onChosen = [this](const std::set<int>&) { chosenChanged(); };
     view.onCutsChanged = [this](std::vector<double> cuts) {
         manualCuts = std::move(cuts);
         request(manualCuts);
@@ -331,6 +332,24 @@ void SlicePage::showSliceMenu(int index) {
     const bool kit = kitLayoutShown();
     juce::PopupMenu menu;
     menu.addSectionHeader("Slice " + juce::String(index + 1) + "  \xc2\xb7  "_u + whatOf(slice) + "  \xc2\xb7  "_u + ms(slice.stop - slice.start));
+    // Several slices chosen with ⌘-click: one instrument from them.
+    if (const auto& chosen = view.getChosen(); chosen.size() >= 2) {
+        std::set<int> notes;
+        int unpitched = -1, takes = 0;
+        for (int i : chosen) {
+            const auto& s = slicing->slices[(size_t)i];
+            if (s.pitch) {notes.insert(*s.pitch);++takes;} else if (unpitched < 0) unpitched = i;
+        }
+        const juce::String n(chosen.size());
+        menu.addSectionHeader(n + " chosen slices");
+        menu.addItem("Make an instrument from them by pitch" + (unpitched >= 0 ? "  (slice " + juce::String(unpitched + 1) + " has no note)"
+                         : "  (" + juce::String((int)notes.size()) + (notes.size() == 1 ? " note" : " notes")
+                           + (takes > (int)notes.size() ? juce::String(", repeats as velocity layers") : juce::String()) + ")"),
+                     unpitched < 0, false, [this] { makeChosen(true); });
+        menu.addItem("Make an instrument from them, one per key from " + noteName(36), [this] { makeChosen(false); });
+        menu.addItem("Let them go  (Esc)", [this] { view.setChosen({}); });
+        menu.addSeparator();
+    }
     menu.addItem("Hear it", [this, index] { play(index); });
     menu.addItem("Zoom to it", [this, index] { view.zoomTo(index); });
     menu.addSeparator();
@@ -485,6 +504,21 @@ void SlicePage::makeInstrument(int index) {
         if (onStatus) onStatus(text(e.what()), true);
     }
 }
+void SlicePage::makeChosen(bool byPitch) {
+    if (!slicing || !onCreate) return;
+    const auto& chosen = view.getChosen();
+    try {
+        onCreate(makeChosenInstrument(*slicing, {chosen.begin(), chosen.end()}, byPitch, ss(text(slicing->name) + " chosen")), false);
+    } catch (const std::exception& e) {
+        if (onStatus) onStatus(text(e.what()), true);
+    }
+}
+void SlicePage::chosenChanged() {
+    const auto n = (int)view.getChosen().size();
+    if (onStatus && n > 0)
+        onStatus(juce::String(n) + (n == 1 ? " slice" : " slices") + " chosen  \xc2\xb7  right-click one to make an instrument from them"_u, false);
+    repaint();
+}
 void SlicePage::showPadMenu(int note) {
     if (!slicing) return;
     int current = -1;
@@ -578,6 +612,22 @@ void SlicePage::play(int index) {
 bool SlicePage::handleKey(const juce::KeyPress& key) {
     if (!slicing || slicing->slices.empty()) return false;
     const int count = (int)slicing->slices.size(), i = view.getSelected();
+    // Shift with ← →: choose the slices stepped over. ⌘A chooses every slice, Esc lets them go.
+    if ((key.getKeyCode() == juce::KeyPress::leftKey || key.getKeyCode() == juce::KeyPress::rightKey) && key.getModifiers().isShiftDown()) {
+        const int next = std::clamp(i + (key.getKeyCode() == juce::KeyPress::rightKey ? 1 : -1), 0, count - 1);
+        auto c = view.getChosen();
+        if (i >= 0) c.insert(i);
+        c.insert(next);
+        view.setSelected(next);view.reveal(next);view.setChosen(c);play(next);
+        return true;
+    }
+    if (key == juce::KeyPress('a', juce::ModifierKeys::commandModifier, 0)) {
+        std::set<int> all;
+        for (int k = 0; k < count; ++k) all.insert(k);
+        view.setChosen(all);
+        return true;
+    }
+    if (key == juce::KeyPress::escapeKey && !view.getChosen().empty()) {view.setChosen({});return false;}  // and stop the preview
     if (key == juce::KeyPress::leftKey || key == juce::KeyPress::rightKey) {
         const int next = std::clamp(i + (key == juce::KeyPress::rightKey ? 1 : -1), 0, count - 1);
         view.setSelected(next);view.reveal(next);play(next);repaint();

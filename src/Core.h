@@ -192,6 +192,11 @@ std::string sliceSfz(const Slicing&, double rate, const std::string& sfzFolder);
 Plan makeSliceKit(const Slicing&, const std::string& name, bool pattern);
 // One slice played across the keyboard, two octaves either side of its pitch (or of C4 without one).
 Plan makeSliceInstrument(const Slicing&, int index, const std::string& name);
+// Slices chosen by hand as one instrument. byPitch: each note found on its own key, spread across
+// the keys like the Notes layout, and repeats of a note as velocity layers (softest lowest, at
+// most 8); every slice needs a note. Otherwise one slice per key from firstNote, in loop order,
+// each at its own pitch.
+Plan makeChosenInstrument(const Slicing&, const std::vector<int>& indices, bool byPitch, const std::string& name, int firstNote = 36);
 // Samples that sound like a given one, closest first.
 struct Match { Sample sample; double similarity = 0; };
 struct Similar { std::string id, name, error; std::vector<Match> matches; };

@@ -148,6 +148,12 @@ pitch, such as chords and noise.
   change with no new attack, is cut where the pitch moves to a new held note.
 - Right-click a slice and choose **Make an instrument track from it** to play that
   one slice across the keyboard from its detected note (C4 without one).
+- To make one instrument from slices you pick, ⌘-click them (Shift-click, or
+  Shift+← →, for a run; ⌘A for all; Esc or a plain click lets them go), then
+  right-click one. **By pitch** puts each note on its key, spread across the
+  keyboard as in Notes, and repeats of a note become velocity layers, softest
+  lowest; every slice needs a note. **One per key** puts them on consecutive keys
+  from C2 in loop order, each at its own pitch, for chops to play by hand.
 - With **MIDI pattern** on, creating the kit also writes a MIDI item at the edit
   cursor that plays the loop's rhythm on the new pads. It is written in beats,
   so it follows your project's tempo.
@@ -218,6 +224,7 @@ the closer two dots are, the more alike they sound.
 | ↑ ↓ (Shift) | Slice | the slice's note a semitone (an octave) up or down, by ear |
 | P | Slice (Sounds) | give the selected slice its own pad |
 | Z, +, −, 0 | Slice | zoom to the slice, in, out, whole loop |
+| ⌘-click, Shift-click, Shift+← →, ⌘A | Slice | choose several slices for one instrument (Esc lets them go) |
 | Arrows | Map | step to the nearest sound that way |
 | Return / Backspace | Map | move the map to the selected sound / go back |
 | P | Map | put the sounds along the drawn line on kit pads |
