@@ -1,5 +1,7 @@
 #include "SlicePage.h"
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <map>
 
 namespace sl {
@@ -50,7 +52,7 @@ juce::Colour SlicePage::colourOf(const Slicing::Slice& s) const {
     return kindColour(s.kind);
 }
 
-SlicePage::SlicePage(Host& h, juce::AudioFormatManager& formats, juce::AudioThumbnailCache& cache) : host(h), view(formats, cache) {
+SlicePage::SlicePage(Host& h, juce::AudioFormatManager& f, juce::AudioThumbnailCache& cache) : host(h), formats(f), view(f, cache) {
     addAndMakeVisible(view);
     view.onSelect = [this](int i) { play(i);repaint(); };
     view.onMenu = [this](int i) { showSliceMenu(i); };
@@ -58,10 +60,19 @@ SlicePage::SlicePage(Host& h, juce::AudioFormatManager& formats, juce::AudioThum
         manualCuts = std::move(cuts);
         request(manualCuts);
     };
-    view.onShape = [this](int i, double stop, double attack, double fade) {
-        edit([&](Slicing& s) { shapeSlice(s, i, stop, attack, fade); });
+    view.onShape = [this](int i, double stop, double attack, double fade, double decay, double sustain) {
+        edit([&](Slicing& s) { shapeSlice(s, i, stop, attack, fade);envelopeSlice(s, i, decay, sustain); });
         play(i);
     };
+    setStyle(tuneToggle, "chip");
+    tuneToggle.setClickingTogglesState(true);
+    tuneToggle.setToggleState(host.setting("sliceTune") != "0", juce::dontSendNotification);
+    tuneToggle.setTooltip("On: each note is tuned to its key. Off: the notes keep the loop's own tuning, for a loop that is not at A440");
+    tuneToggle.onClick = [this] {
+        host.setting("sliceTune", tuneToggle.getToggleState() ? "1" : "0");
+        edit([&](Slicing& s) { s.tuned = tuneToggle.getToggleState(); });
+    };
+    addChildComponent(tuneToggle);
     for (auto* b : {&hitsMode, &gridMode}) {setStyle(*b, "tab");b->setRadioGroupId(31);addAndMakeVisible(*b);}
     for (auto* b : {&everyLayout, &soundsLayout, &notesLayout, &kitLayout}) {setStyle(*b, "tab");b->setRadioGroupId(32);addAndMakeVisible(*b);}
     for (auto* b : {&hitsMode, &gridMode, &everyLayout, &soundsLayout, &notesLayout, &kitLayout}) b->setClickingTogglesState(true);
@@ -137,7 +148,92 @@ void SlicePage::setLoop(const Sample& s) {
     source = s;slicing.reset();manualCuts.clear();problem.clear();remembered.clear();focusedPad = -1;
     view.setFile(s.file, s.duration.value_or(0), "");
     view.setParts({});
+    if (!restore()) request();
+}
+std::string SlicePage::savedPath(const std::string& id) {
+    // Catalogue IDs are hex; anything else (a file sliced directly) is kept by a hash of its ID.
+    const bool hex = !id.empty() && std::all_of(id.begin(), id.end(), [](char c) { return std::isxdigit((unsigned char)c); });
+    const auto name = hex ? id : ss(juce::String::toHexString(juce::String(id).hashCode64()));
+    return (std::filesystem::path(host.dataFolder()) / "Slices" / (name + ".json")).string();
+}
+void SlicePage::save() {
+    if (!slicing || slicing->id.empty()) return;
+    slicing->cuts = manualCuts;
+    const auto path = std::filesystem::path(savedPath(slicing->id));
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto temporary = path.string() + ".part";
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out << saveSlicing(*slicing);
+        if (!out) return;
+    }
+    std::filesystem::rename(temporary, path, ec);
+}
+bool SlicePage::restore() {
+    if (!source) return false;
+    std::ifstream in(savedPath(source->id), std::ios::binary);
+    if (!in) return false;
+    try {
+        std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto s = loadSlicing(raw);
+        if (s.id != source->id) return false;
+        s.file = source->file;  // where the loop is now
+        manualCuts = s.cuts;
+        // The controls as they were left.
+        (s.mode == "grid" ? gridMode : hitsMode).setToggleState(true, juce::dontSendNotification);
+        (s.layout == "kit" ? kitLayout : s.layout == "notes" ? notesLayout : s.layout == "sounds" ? soundsLayout : everyLayout)
+            .setToggleState(true, juce::dontSendNotification);
+        tuneToggle.setToggleState(s.tuned, juce::dontSendNotification);
+        slicing = std::move(s);
+        remembered[slicing->layout] = *slicing;
+        view.setFile(slicing->file, slicing->duration, "");
+        updateView();
+        view.setSelected(0);
+        updateControls();repaint();
+        if (onStatus) onStatus("Reopened " + text(slicing->name) + " as you left it  \xc2\xb7  right-click a slice to start over"_u, false);
+        return true;
+    } catch (const std::exception&) {
+        return false;  // an unreadable save is sliced afresh
+    }
+}
+void SlicePage::startOver() {
+    if (!source) return;
+    std::error_code ec;
+    std::filesystem::remove(savedPath(source->id), ec);
+    slicing.reset();manualCuts.clear();remembered.clear();focusedPad = -1;
     request();
+}
+void SlicePage::trim(int index) {
+    if (!slicing) return;
+    int changed = 0;
+    edit([&](Slicing& s) { changed = trimSilence(s, index); });
+    if (onStatus)
+        onStatus(changed == 0 ? juce::String("No silence to trim") : "Trimmed the silence after " + juce::String(changed) + (changed == 1 ? " slice" : " slices"), false);
+    if (index >= 0) play(index);
+}
+void SlicePage::saveSfz() {
+    if (!slicing || !source) return;
+    // The loop's sample rate, for offsets in samples.
+    std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(juce::File(text(slicing->file))));
+    if (!reader) {if (onStatus) onStatus("Cannot read the loop to find its sample rate", true);return;}
+    const double rate = reader->sampleRate;
+    const auto start = juce::File(text(slicing->file)).getSiblingFile(kitName() + ".sfz");
+    chooser = std::make_unique<juce::FileChooser>("Save the pads as an SFZ instrument", start, "*.sfz");
+    chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+        [safe = juce::Component::SafePointer<SlicePage>(this), rate](const juce::FileChooser& c) {
+            if (!safe || !safe->slicing) return;
+            const auto file = c.getResult();
+            if (file == juce::File()) return;
+            try {
+                const auto sfz = sliceSfz(*safe->slicing, rate, ss(file.getParentDirectory().getFullPathName()));
+                if (!file.replaceWithText(text(sfz)))
+                    throw std::runtime_error("Cannot write " + ss(file.getFullPathName()));
+                if (safe->onStatus) safe->onStatus("Saved " + file.getFileName() + ": it plays the original loop, which stays where it is", false);
+            } catch (const std::exception& e) {
+                if (safe->onStatus) safe->onStatus(text(e.what()), true);
+            }
+        });
 }
 void SlicePage::timerCallback() { stopTimer();request(); }
 void SlicePage::request(std::vector<double> cuts) {
@@ -169,7 +265,9 @@ void SlicePage::setSlicing(Slicing s) {
     if (slicing) carryShapes(s, *slicing);
     if (auto old = remembered.find(s.layout); old != remembered.end()) carryEdits(s, old->second);
     slicing = std::move(s);
+    slicing->tuned = tuneToggle.getToggleState();
     remembered[slicing->layout] = *slicing;
+    save();
     view.setFile(slicing->file, slicing->duration, "");
     view.setBusy(false);
     updateView();
@@ -203,7 +301,7 @@ void SlicePage::updateView() {
                                    : silent ? juce::String()
                                    : "\xe2\x86\x92 "_u + (kitLayoutShown() ? juce::String(s.plays) : noteName(s.plays));
             parts.push_back({s.start, s.end, juce::String(s.index + 1) + " " + whatOf(s), pad, colourOf(s),
-                             s.note.has_value(), silent, focusedPad >= 0 && s.plays == focusedPad, s.stop, s.attack, s.fade});
+                             s.note.has_value(), silent, focusedPad >= 0 && s.plays == focusedPad, s.stop, s.attack, s.fade, s.decay, s.sustain});
         }
     }
     view.setParts(std::move(parts));
@@ -217,6 +315,7 @@ void SlicePage::edit(const std::function<void(Slicing&)>& change) {
         return;
     }
     remembered[slicing->layout] = *slicing;
+    save();
     updateView();repaint();
 }
 void SlicePage::focusPad(int note) {
@@ -297,11 +396,19 @@ void SlicePage::showSliceMenu(int index) {
     // A track that plays this one slice across the keyboard, from its own pitch.
     menu.addItem("Make an instrument track from it  (" + (slice.pitch ? "root " + noteName(*slice.pitch) : juce::String("no clear pitch: root C4")) + ")",
                  [this, index] { makeInstrument(index); });
+    if (slice.tail < slice.stop - .015)
+        menu.addItem("Trim the silence after it  (" + ms(slice.stop - slice.tail) + ")", [this, index] { trim(index); });
     if (shaped(slice))
-        menu.addItem("Reset its length and fades", [this, index] {
-            edit([&](Slicing& s) { auto& x = s.slices[(size_t)index];shapeSlice(s, index, x.end, sliceAttack, sliceFade); });
+        menu.addItem("Reset its length, fades and decay", [this, index] {
+            edit([&](Slicing& s) {
+                auto& x = s.slices[(size_t)index];
+                shapeSlice(s, index, x.end, sliceAttack, sliceFade);envelopeSlice(s, index, -1, 1);
+            });
             play(index);
         });
+    menu.addSeparator();
+    menu.addItem("Trim the silence after every slice", [this] { trim(-1); });
+    menu.addItem("Start this loop over: forget its cuts and choices", [this] { startOver(); });
     menu.showMenuAsync(juce::PopupMenu::Options().withMousePosition());
 }
 void SlicePage::addNoteMenu(juce::PopupMenu& menu, int index) {
@@ -419,6 +526,25 @@ void SlicePage::showPadMenu(int note) {
         }
     }
     menu.addSubMenu("Move to another note (swaps with a pad there)", move);
+    // Hats choke each other; any pads can share a group.
+    juce::PopupMenu choke;
+    const int group = slicing->chokes.contains(note) ? slicing->chokes.at(note) : 0;
+    choke.addItem("None", true, group == 0, [this, note] { edit([&](Slicing& s) { setChoke(s, note, 0); }); });
+    for (int g = 1; g <= 4; ++g) {
+        juce::StringArray members;
+        for (auto& [n, x] : slicing->chokes) if (x == g && n != note) members.add(padName(n));
+        choke.addItem("Group " + juce::String(g) + (members.isEmpty() ? juce::String() : "  (with " + members.joinIntoString(", ") + ")"), true, group == g,
+                      [this, note, g] { edit([&](Slicing& s) { setChoke(s, note, g); }); });
+    }
+    menu.addSubMenu("Choke group" + (group ? ": " + juce::String(group) : juce::String()) + "  (a pad in a group stops the others)", choke);
+    juce::PopupMenu gain;
+    const double db = slicing->gains.contains(note) ? slicing->gains.at(note) : 0.0;
+    for (double v : {6.0, 3.0, 0.0, -3.0, -6.0, -9.0, -12.0, -18.0})
+        gain.addItem((v > 0 ? "+" : "") + juce::String((int)v) + " dB", true, std::abs(db - v) < .01, [this, note, v] { edit([&](Slicing& s) { setGain(s, note, v); }); });
+    menu.addSubMenu("Gain: " + (std::abs(db) < .01 ? juce::String("0 dB") : (db > 0 ? "+" : "") + juce::String(db, 1) + " dB"), gain);
+    if (const int takes = takesOf(*slicing, note); takes >= 2)
+        menu.addItem("Its " + juce::String(std::min(takes, 8)) + " takes as velocity layers, softest to loudest", true, slicing->layered.contains(note),
+                     [this, note] { edit([&](Slicing& s) { setLayered(s, note, !s.layered.contains(note)); }); });
     menu.addItem(kitLayoutShown() ? "Remove this pad" : "Remove this key", [this, note] { edit([&](Slicing& s) { removePad(s, note); }); });
     menu.showMenuAsync(juce::PopupMenu::Options().withMousePosition());
 }
@@ -517,8 +643,11 @@ void SlicePage::showExportMenu() {
     const bool tracks = host.setting("kitExport") == "tracks";
     menu.addItem(1, "One track, pads in an FX container", true, !tracks);
     menu.addItem(2, "Folder with a track per pad", true, tracks);
+    menu.addSeparator();
+    menu.addItem(3, "Save as an SFZ instrument\xe2\x80\xa6"_u, slicing.has_value());
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&exportButton), [safe = juce::Component::SafePointer<SlicePage>(this)](int choice) {
         if (!safe || choice == 0) return;
+        if (choice == 3) {safe->saveSfz();return;}
         safe->host.setting("kitExport", choice == 2 ? "tracks" : "track");
         safe->updateControls();safe->repaint();
     });
@@ -557,6 +686,8 @@ void SlicePage::resized() {
     // The kit's pads, under the view: pick one to see and change which slice it plays.
     padArea = padsShown() ? area.removeFromBottom(30) : juce::Rectangle<int>();
     if (!padArea.isEmpty()) area.removeFromBottom(8);
+    tuneToggle.setVisible(notesLayoutShown());
+    if (tuneToggle.isVisible()) tuneToggle.setBounds(titleArea.removeFromRight(110).withSizeKeepingCentre(110, 26));
     // In Sounds, how readily slices are told apart: on the right of the title row.
     distinct.setVisible(soundsLayoutShown());
     distinctLabel = {};
@@ -622,7 +753,11 @@ void SlicePage::paint(juce::Graphics& g) {
             if (focused) {g.setColour(colour);g.drawRoundedRectangle(chip.toFloat().reduced(.5f), 7.f, 1.f);}
             g.setColour(colour);g.fillEllipse((float)chip.getX() + 9.f, chip.getCentreY() - 3.5f, 7.f, 7.f);
             auto inner = chip.withTrimmedLeft(22).withTrimmedRight(6);
-            const juce::String main = padName(note), extra = "  slice " + juce::String(source.first + 1);
+            juce::String extra = "  slice " + juce::String(source.first + 1);
+            if (slicing->chokes.contains(note)) extra << "  \xc2\xb7 choke "_u << slicing->chokes.at(note);
+            if (slicing->layered.contains(note)) extra << "  \xc2\xb7 layers"_u;
+            if (slicing->gains.contains(note)) {const double v = slicing->gains.at(note);extra << "  " << (v > 0 ? "+" : "") << juce::String(v, 0) << " dB";}
+            const juce::String main = padName(note);
             g.setColour(ink);
             const int mainWidth = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), main);
             g.drawText(mainWidth <= inner.getWidth() ? main : kitLayoutShown() ? juce::String(note) : noteName(note), inner,
@@ -669,6 +804,9 @@ void SlicePage::paint(juce::Graphics& g) {
                                   + "  \xc2\xb7  "_u + ms(s.stop - s.start);
             if (s.stop < s.end - 1e-6) detail << " of " << ms(s.end - s.start);
             if (shaped(s)) detail << "  \xc2\xb7  "_u << "fades " << ms(s.attack) << " / " << ms(s.fade);
+            if (s.sustain < .999)
+                detail << "  \xc2\xb7  "_u << "decays over " << ms(s.decay) << " to "
+                       << (s.sustain <= 1e-3 ? juce::String("silence") : juce::String(juce::roundToInt(20 * std::log10(s.sustain))) + " dB");
             g.setColour(muted);
             g.setFont(font(12.f));
             g.drawText(detail, info, juce::Justification::centredRight, true);

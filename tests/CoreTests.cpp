@@ -12,6 +12,36 @@ int main(){
     try{
         auto file=std::filesystem::temp_directory_path()/("sl-test-"+std::to_string(getpid())+".wav");
         {std::ofstream f(file);f<<"synthetic fixture";}
+        // Map: a seed and its neighbours; a drawn line picks the sounds near it, in its order.
+        {
+            auto map=parseMap(R"({"seed":{"sample":{"id":"s","name":"Seed"},"x":0,"y":0},
+                "points":[{"sample":{"id":"a","name":"A"},"x":0.5,"y":0.1,"similarity":0.9},{"sample":{"id":"b","name":"B"},"x":-2,"y":0.5,"similarity":0.4}]})");
+            check(map.seed.sample.id=="s"&&map.points.size()==2&&map.points[0].similarity==.9&&map.points[1].x==-1,"map, kept within -1..1");
+            bool threw=false;try{parseMap(R"({"points":[]})");}catch(const std::exception&){threw=true;}
+            check(threw,"a map needs its seed");
+            std::vector<std::pair<double,double>> points{{0,0},{10,1},{5,-1},{5,20},{10,10}};
+            std::vector<std::pair<double,double>> line{{10,0},{0,0}};
+            check(alongPath(points,line,2,16)==std::vector<int>{1,2,0},"in the order the line reaches them");
+            check(alongPath(points,line,2,2)==std::vector<int>{1,0},"spread along it when there are more");
+            check(alongPath(points,{{4,-5}},2,16).empty()&&alongPath(points,{},2,16).empty(),"nothing near, or no line");
+            check(alongPath(points,{{10,10}},.5,16)==std::vector<int>{4},"a click-sized line");
+        }
+        // Copies: a plan follows its files to their copies, and a missing one stops it.
+        {
+            auto copies=parseCopies(R"([{"source":"/a/k.wav","copy":"/p/SampleLib/k.wav","status":"copied","id":"x"},
+                                        {"source":"/a/h.wav","copy":"/p/SampleLib/h.wav","status":"existing"},
+                                        {"source":"/a/gone.wav","copy":null,"status":"missing"}])");
+            check(copies.size()==3&&copies[1].status=="existing"&&copies[2].copy.empty(),"copy reply");
+            Plan plan;plan.regions={Region{"/a/k.wav"},Region{"/a/h.wav"},Region{"/a/k.wav"}};
+            check(planFiles(plan)==std::vector<std::string>{"/a/k.wav","/a/h.wav"},"each file once");
+            relinkPlan(plan,copies);
+            check(plan.regions[0].path=="/p/SampleLib/k.wav"&&plan.regions[2].path=="/p/SampleLib/k.wav"&&plan.regions[1].path=="/p/SampleLib/h.wav","relinked");
+            Plan gone;gone.regions={Region{"/a/gone.wav"}};
+            bool threw=false;try{relinkPlan(gone,copies);}catch(const std::exception&){threw=true;}
+            check(threw&&gone.regions[0].path=="/a/gone.wav","a missing copy stops the plan");
+            threw=false;try{parseCopies(R"([{"source":"/a","copy":null,"status":"copied"}])");}catch(const std::exception&){threw=true;}
+            check(threw,"a copy with no path is rejected");
+        }
         nlohmann::json item={{"id","one"},{"name","Flute"},{"library","test"},{"relative","Flute C4.wav"},{"resolved",file.string()},{"type","oneshot"},{"note",60},{"bpm",nullptr},{"audio",{{"duration",1.2},{"rate",44100},{"bits",24},{"channels",2}}}};
         auto offline=item;offline["id"]="two";offline["resolved"]=nullptr;offline["note"]=nullptr;
         auto rows=parseSamples(nlohmann::json::array({item,offline}).dump());
@@ -159,6 +189,11 @@ int main(){
             Sample loop;loop.file=file.string();loop.name="Melody";loop.id="loop";loop.instrument="bass";
             auto note=sliceSample(loop,notes,notes.slices[0]);
             check(note.instrument=="bass"&&note.note==57,"a note keeps its loop's sound and its pitch");
+            // The tuning switch: off, every note keeps the loop's own tuning.
+            auto untuned=parseSlicing(melody.dump());untuned.tuned=false;
+            auto loose=makeSliceKit(untuned,"Loose",false);
+            check(std::all_of(loose.regions.begin(),loose.regions.end(),[](auto& r){return r.tune==0;}),"untuned notes");
+            check(makeSliceInstrument(untuned,0,"One").regions[0].tune==0,"an untuned single slice");
             // A note chosen by ear: played as it is, on its own key, and back again.
             auto byEar=parseSlicing(melody.dump());
             setPitch(byEar,1,66);
@@ -194,6 +229,65 @@ int main(){
             std::ifstream wav(tone,std::ios::binary);std::string head(12,'\0');wav.read(head.data(),12);
             check(head.substr(0,4)=="RIFF"&&head.substr(8,4)=="WAVE"&&std::filesystem::file_size(tone)==44+44100*3/2*2&&referenceTone(69)==tone,"reference tone");
             rejects([&]{referenceTone(128);});
+        }
+        // Hats choke each other; pads take gain and choke groups; repeats become velocity layers.
+        {
+            auto hats=sliced;hats["layout"]="kit";
+            hats["slices"]=nlohmann::json::array({
+                {{"index",0},{"start",0.0},{"end",0.5},{"beat",0.0},{"kind","hat"},{"note",42},{"plays",42},{"level",-3},{"tail",0.2}},
+                {{"index",1},{"start",0.5},{"end",1.0},{"beat",1.0},{"kind","open hat"},{"note",46},{"plays",46},{"level",-1}},
+                {{"index",2},{"start",1.0},{"end",2.0},{"beat",2.0},{"kind","hat"},{"note",nullptr},{"plays",42},{"level",-9}},
+                {{"index",3},{"start",2.0},{"end",4.0},{"beat",4.0},{"kind","kick"},{"note",36},{"plays",36},{"level",0}}});
+            auto kit=parseSlicing(hats.dump());
+            check(kit.chokes==std::map<int,int>{{42,1},{46,1}}&&!slicesEdited(kit),"hats choke each other");
+            check(kit.slices[0].tail==0.2&&kit.slices[1].tail==1.0,"tails, or the end without one");
+            setGain(kit,36,-6);setChoke(kit,36,2);setLayered(kit,42,true);
+            check(slicesEdited(kit)&&takesOf(kit,42)==2&&takesOf(kit,36)==1,"pad choices");
+            auto plan=makeSliceKit(kit,"Hats",true);
+            check(plan.layers&&plan.regions.size()==4,"a layered pad has a region per take");
+            check(chokeGroups(plan)==std::map<int,int>{{36,2},{42,1},{46,1}},"choke groups by note");
+            const Region* soft=nullptr;const Region* loud=nullptr;const Region* kick=nullptr;
+            for(auto& r:plan.regions){if(r.low==42&&r.lowVelocity==1)soft=&r;if(r.low==42&&r.highVelocity==127)loud=&r;if(r.low==36)kick=&r;}
+            check(soft&&loud&&soft!=loud&&soft->highVelocity==63&&loud->lowVelocity==64,"softest take on the low velocities");
+            check(std::abs(soft->start-.25)<1e-9&&std::abs(loud->start-0)<1e-9,"each layer plays its own take");
+            check(kick&&kick->gain==-6&&kick->choke==2,"gain and choke on the region");
+            int quiet=0,hard=0;
+            for(auto& n:plan.pattern){if(n.note==42&&n.velocity<=63)++quiet;if(n.note==42&&n.velocity>=64)++hard;}
+            check(quiet==1&&hard==1,"the pattern plays each take at its own velocity");
+            movePad(kit,36,37);
+            check(kit.gains.at(37)==-6&&kit.chokes.at(37)==2&&!kit.gains.contains(36),"pad choices move with the pad");
+            removePad(kit,37);check(!kit.gains.contains(37)&&!kit.chokes.contains(37),"and go with it");
+            restoreSlices(kit);check(kit.layered.empty()&&!slicesEdited(kit),"reset");
+            // Saved and reopened: every choice survives.
+            envelopeSlice(kit,1,.05,.25);shapeSlice(kit,0,.3,.002,.01);setPitch(kit,1,70);setLayered(kit,42,true);namePad(kit,46,"Open");
+            kit.cuts={0.5,1.0};kit.tuned=false;
+            auto again=loadSlicing(saveSlicing(kit));
+            check(saveSlicing(again)==saveSlicing(kit),"a saved slicing reopens as it was");
+            rejects([&]{loadSlicing("{\"version\":2}");});
+            // Decay: a level to dB on the sampler, kept within the slice; a level of 1 is none.
+            Sample loop;loop.file=file.string();loop.name="Hats";loop.id="loop";
+            auto tight=sliceSample(loop,kit,kit.slices[1]);
+            check(tight.decay==.05&&tight.sustain==.25,"a tightened slice");
+            auto shaped=makeSliceKit(kit,"Hats",false);
+            for(auto& r:shaped.regions)if(r.low==46)check(r.decay==.05&&std::abs(r.sustain+12.04)<.01,"decay and sustain in dB");
+            envelopeSlice(kit,1,9,1);check(kit.slices[1].decay<0,"no decay at full level");
+            envelopeSlice(kit,1,9,.5);check(kit.slices[1].decay<=.5,"a decay within the slice");
+            // Silence: a slice stops just after its sound ends.
+            check(trimSilence(kit,-1)==1&&std::abs(kit.slices[0].stop-.21)<1e-9,"only slice 0 ends in silence");
+            check(trimSilence(kit,-1)==0,"trimmed already");
+            shapeSlice(kit,0,.5,.001,.005);
+            check(trimSilence(kit,0)==1&&std::abs(kit.slices[0].stop-.21)<1e-9&&kit.slices[0].fade>=.01,"trimmed after its tail");
+            // SFZ: offsets in samples, layers, choke groups.
+            auto sfz=sliceSfz(kit,1000,file.parent_path().string());
+            check(sfz.find("sample="+file.filename().string())!=std::string::npos,"a sample path beside the SFZ");
+            check(sfz.find("offset=500 end=999 key=46")!=std::string::npos&&sfz.find("group=1 off_by=1")!=std::string::npos,"sfz regions");
+            check(sfz.find("lovel=1 hivel=63")!=std::string::npos&&sfz.find("loop_mode=one_shot")!=std::string::npos,"sfz layers");
+            rejects([&]{sliceSfz(kit,0,"");});
+            auto effect=chokeEffect(2);
+            check(effect.find("slider4:0<0,4,1>-Group 2")!=std::string::npos&&effect.find("midisend")!=std::string::npos,"choke effect");
+            // The Kits page chokes an open hat with the closed hat too, but not a jam.
+            std::vector<std::pair<int,Sample>> pads{{42,loop},{46,loop},{36,loop}};
+            check(chokeGroups(makeKit(pads,"Kit")).size()==2&&chokeGroups(makeKit(pads,"Jam",true)).empty(),"kit hats choke");
         }
         auto bad=sliced;bad["slices"][0]["end"]=0.0;rejects([&]{parseSlicing(bad.dump());});
         Plan wrong=sliceKit;wrong.regions[0].end=1.5;rejects([&]{validatePlan(wrong);});

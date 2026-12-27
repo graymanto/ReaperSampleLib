@@ -40,6 +40,8 @@ From there:
   for "snares that sound like this kick's snap". Click × on the
   *Like …* chip, or press ⌘F, to go back to searching.
 - **Slice** opens a loop on the Slice page.
+- **M** (or right-click › **Map the sounds around it**) opens the Map page
+  around a sound.
 - **F** marks a favourite (★). **Saved ▾** brings back your favourites and any
   search you have saved, chips included.
 
@@ -131,8 +133,19 @@ pitch, such as chords and noise.
 - The selected slice shows its envelope. Drag the tab at its end to stop it short
   without moving the next cut, and the dots at the top to set its fade in and
   fade out (they appear once the slice is wide enough; Z zooms to it).
-  Double-click a handle to reset it. The waveform is drawn through the envelope,
-  previews play it, and RS5K gets the stop, attack and release.
+  Double-click a handle to reset it. The diamond sets a decay: drag it down to the
+  level the sound settles at and sideways for how long it takes, to tighten a
+  ringing hit. The waveform is drawn through the envelope, previews play it, and
+  RS5K gets the stop, attack, release, decay and sustain.
+- **Trim the silence after it** (right-click a slice), or after every slice, stops
+  each slice just after its sound ends, with a short fade.
+- Right-click a pad in the strip for its **Choke group** (an open hat stops when a
+  closed hat plays; hats are grouped for you), its **Gain**, and, when several
+  slices play it, **its takes as velocity layers**: the softest take on the lowest
+  velocities, and the pattern plays each take at its own velocity.
+- In Notes, **Tune notes** tunes each note to its key; turn it off to keep the
+  loop's own tuning, for a loop that is not at A440. A legato line, where notes
+  change with no new attack, is cut where the pitch moves to a new held note.
 - Right-click a slice and choose **Make an instrument track from it** to play that
   one slice across the keyboard from its detected note (C4 without one).
 - With **MIDI pattern** on, creating the kit also writes a MIDI item at the edit
@@ -141,7 +154,28 @@ pitch, such as chords and noise.
 
 **Create kit track** (**Create instrument** in Notes) works as on the Kits page, and **Load into kit pads** puts
 the slices on the Kits page to mix with other sounds. Nothing is cut out of the
-file: each pad plays its part of the original.
+file: each pad plays its part of the original. **▾ › Save as an SFZ
+instrument…** writes the pads as an SFZ file that plays the original loop, with
+the fades, decay, tuning, gain, layers and choke groups.
+
+Each loop is kept as you left it: open it again and its cuts, pads, names, notes
+and envelopes are back. Right-click a slice › **Start this loop over** to forget
+them.
+
+### Map: wander through similar sounds
+
+Choose a sound from the sidebar (or press M on one in Browse). The Map places it
+in the middle and the 120 sounds most like it around it, coloured by sound:
+the closer two dots are, the more alike they sound.
+
+- Click a dot to hear it; the arrow keys step to the nearest sound that way.
+- Double-click a sound (or press Return) to move the map to it, and wander from
+  there. **Back** (or Backspace) returns to where you were.
+- Draw a line across the sounds you want: up to 16 along it are numbered in
+  order, and **Put on kit pads** (P) puts them on the empty kit pads from the
+  selected one up, locked so a reroll keeps them.
+- Right-click a sound to map around it, put it on the selected pad, insert it on a
+  track or make it a favourite.
 
 ### Things worth knowing
 
@@ -153,16 +187,25 @@ file: each pad plays its part of the original.
   it has got. A library of about 5,000 samples takes around a minute.
 - Offline samples (on a disconnected drive) still show in searches with Local
   only off, so you know they exist, but cannot be played or used.
+- Tracks play your original files unless you choose otherwise in Settings (the
+  gear): **New tracks play** copies in the project's folder (a SampleLib folder
+  in its media folder; save the project first) or in a shared pool that every
+  project can use. Identical audio is copied once. **Copy this project's audio**
+  copies what an existing project's samplers and audio items use and points
+  them at the copies, in one undo step, including audio you dragged in.
+  Originals are never moved or changed, and SampleLib remembers which sample
+  each copy came from.
 
 ## Keyboard
 
 | Key | Where | Does |
 | --- | --- | --- |
-| ⌘1 to ⌘5 | anywhere | Browse, Instruments, Kits, Jam, Slice |
+| ⌘1 to ⌘6 | anywhere | Browse, Instruments, Kits, Jam, Slice, Map |
 | ⌘F or / | anywhere | search |
 | Space / Esc | anywhere | preview / stop |
 | Return | Browse | insert on the selected track |
 | P | Browse | add to a pad |
+| M | Browse | map the sounds around it |
 | S | Browse, Kits, Jam | similar sounds |
 | F | Browse | favourite |
 | Arrows | Kits, Jam, Slice | move between pads or slices |
@@ -175,6 +218,9 @@ file: each pad plays its part of the original.
 | ↑ ↓ (Shift) | Slice | the slice's note a semitone (an octave) up or down, by ear |
 | P | Slice (Sounds) | give the selected slice its own pad |
 | Z, +, −, 0 | Slice | zoom to the slice, in, out, whole loop |
+| Arrows | Map | step to the nearest sound that way |
+| Return / Backspace | Map | move the map to the selected sound / go back |
+| P | Map | put the sounds along the drawn line on kit pads |
 
 ## Install
 
@@ -249,7 +295,13 @@ How RS5K is set up:
 - **Kit pads and slices:** these play at their own pitch on one note, and keep ringing after note-off. A slice sets RS5K's sample start and end offsets, its attack and its release (from the slice's fades).
 - **Sliced notes:** each covers the keys halfway to its neighbours, stops on note-off, and is tuned with RS5K's pitch adjust.
 - **Jam pads:** these play while the key is held.
-- **What is refused:** round robins are reduced to the first variation. Overlapping regions, loops and offline files are refused before anything is created.
+- **Choke groups:** RS5K has none, so a small JSFX (`SampleLib/choke`, written to
+  REAPER's Effects folder) sits first on the kit's track. A note in a group sends
+  note-offs to the others in it and holds back the group's own note-offs, and
+  those pads obey note-offs, so they ring to their end unless choked.
+- **Velocity layers:** one RS5K per take, each on its velocity range.
+- **What is refused:** round robins are reduced to the first variation: RS5K
+  cannot alternate between samplers on one note. Overlapping regions, loops and offline files are refused before anything is created.
 
 See [docs/TESTING.md](docs/TESTING.md) for what has been checked in REAPER, and
 [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.

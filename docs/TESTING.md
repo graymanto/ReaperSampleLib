@@ -10,6 +10,37 @@ Tested in a disposable project against the real catalogue, with SampleLib at its
 - **Similar in Browse:** this was checked in the preview app against the real catalogue. "HE Kick 01 E" listed 100 one-shots, kicks first, from 84% down. Vary on a random kit kept each pad's instrument.
 - **Not yet checked by ear in REAPER:** slice audition stopping at the slice's end, and the favourite and saved-search menus.
 
+## Copies, slicing extras and the Map (not yet run in REAPER)
+
+Tested without REAPER: SampleLib's `copy` and `origin` (copied, reused when the audio is the
+same, a renamed copy beside another file of the same name, inside, missing, the pool's library
+layout, a copy of a copy still knowing its sample), `map` (seed at the centre, the other kick
+nearer than the hat, everything within -1..1) and slice tails and pitch cuts (smoke tests); and
+in the core tests: copy replies and plans relinked to them, choke groups suggested for hats and
+carried with pads, gain, velocity layers (regions per take and the pattern's velocities), decay
+and sustain in dB, trimming silence, the tuning switch, saving and reopening a slicing, the SFZ
+text, the choke JSFX text, map replies and picking along a drawn line. The Map page and a kit's
+pad strip were rendered in the preview app.
+
+Pitch cuts on real loops: one extra cut on "STCR2 90DH 124 Bass Loop 01" and one on a Carnatic
+vocal; none on harmonium, santoor, sitar or bowed loops. Synthetic legato tones are cut by the
+hit detector already, so no synthetic test isolates the pitch cut.
+
+To check in REAPER:
+- Settings › New tracks play › copies in the project's folder: with an unsaved project the
+  status asks to save; saved, a kit's pads play files in `<media folder>/SampleLib`.
+- Copy this project's audio: RS5K instances (inside FX containers too) and audio items now play
+  the copies; their sample offsets, fades and pitch are unchanged; one Undo restores the originals.
+- Choke: a kit with closed and open hats gets the `SampleLib/choke` JSFX first in the chain; the
+  open hat rings past its note-off and stops when the closed hat plays. Folder export: the JSFX is
+  on the MIDI track.
+- Gain, decay and sustain reach RS5K's Volume, Decay and Sustain (whether RS5K applies decay when
+  note-offs are ignored is not known yet).
+- Velocity layers: soft and hard hits play different takes; the pattern's velocities differ.
+- A sliced loop reopens as left after closing and reopening the window, and after a REAPER restart.
+- SFZ: the saved file loads in an SFZ player (sforzando) and plays the same slices.
+- Map: drawing across sounds numbers them; Put on kit pads fills empty pads from the selected one.
+
 ## Notes by ear, reference tones and the Sounds layout (not yet run in REAPER)
 
 On "XRC 140 D Santoor Gtr 1" every slice YIN measured had been D2: a D4 drone and an F#4

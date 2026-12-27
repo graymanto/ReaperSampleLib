@@ -4,6 +4,11 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <functional>
+#include <fstream>
+#include <iterator>
+#include <cstring>
+#include <map>
 #include <stdexcept>
 #include <vector>
 #include <cstdlib>
@@ -124,6 +129,15 @@ void setNorm(MediaTrack* t,int fx,int i,double value,const char* label) {
     if(i<0||!TrackFX_SetParamNormalized(t,fx,i,std::clamp(value,0.,1.)))
         throw std::runtime_error(std::string("RS5K parameter unavailable: ")+label);
 }
+// The value REAPER shows for a normalized parameter value; "-inf" (a level of nothing) is -150.
+double shown(MediaTrack* t,int fx,int param,double v) {
+    char buf[128]{};
+    if(!TrackFX_FormatParamValueNormalized(t,fx,param,v,buf,sizeof buf))throw std::runtime_error("RS5K parameter formatting unavailable");
+    if(std::strstr(buf,"inf"))return buf[0]=='-'?-150.0:150.0;
+    char* end=nullptr;const double result=std::strtod(buf,&end);
+    if(end==buf||!std::isfinite(result))throw std::runtime_error(std::string("Unexpected parameter format: ")+buf);
+    return result;
+}
 double formatted(MediaTrack* t,int fx,int param,double v) {
     char buf[128]{};
     if(!TrackFX_FormatParamValueNormalized(t,fx,param,v,buf,sizeof buf))throw std::runtime_error("RS5K pitch formatting unavailable");
@@ -146,10 +160,10 @@ void pitch(MediaTrack* t,int fx,int param,int semitones,const char* label) {
 void displayed(MediaTrack* t,int fx,int param,double value,const char* label) {
     if(param<0)throw std::runtime_error(std::string("RS5K parameter unavailable: ")+label);
     double lo=0,hi=1;
-    const double low=formatted(t,fx,param,0),high=formatted(t,fx,param,1);
+    const double low=shown(t,fx,param,0),high=shown(t,fx,param,1);
     if(high<=low)throw std::runtime_error(std::string("Unexpected RS5K range for ")+label);
     value=std::clamp(value,low,high);
-    for(int i=0;i<48;++i){const double m=(lo+hi)/2;(formatted(t,fx,param,m)<value?lo:hi)=m;}
+    for(int i=0;i<48;++i){const double m=(lo+hi)/2;(shown(t,fx,param,m)<value?lo:hi)=m;}
     setNorm(t,fx,param,hi,label);
 }
 }
@@ -176,7 +190,8 @@ void configureSampler(MediaTrack* track,int fx,const Region& r,const Plan& plan)
     int consume=parameter(track,fx,{"filterplayednotes","removeplayednotesfromfxchainmidistream","removeplayednotes","removemidi","removemidionplayednotes"});
     setNorm(track,fx,consume,0,"MIDI consumption");
     int obey=parameter(track,fx,{"obeynoteoffs","obeynoteoff"});
-    setNorm(track,fx,obey,plan.kit&&!plan.gate?0:1,"obey note offs");
+    // A pad in a choke group stops on the note-off the choke sends (its own note-offs are held back).
+    setNorm(track,fx,obey,plan.kit&&!plan.gate&&r.choke==0?0:1,"obey note offs");
     // A slice plays only its part of the file: RS5K's offsets are fractions of the sample's length.
     if(r.start>0||r.end<1) {
         setNorm(track,fx,parameter(track,fx,{"samplestartoffset"}),r.start,"sample start offset");
@@ -186,6 +201,12 @@ void configureSampler(MediaTrack* track,int fx,const Region& r,const Plan& plan)
     if(r.attack>=0)displayed(track,fx,parameter(track,fx,{"attack"}),r.attack*1000,"attack");
     if(r.release>=0)displayed(track,fx,parameter(track,fx,{"release"}),r.release*1000,"release");
     if(std::abs(r.tune)>1e-4)displayed(track,fx,parameter(track,fx,{"pitchadjust"}),r.tune,"pitch adjust");
+    if(std::abs(r.gain)>1e-3)displayed(track,fx,parameter(track,fx,{"volume","gain"}),r.gain,"volume");
+    // A tightened hit: decay in ms to a sustain level in dB.
+    if(r.decay>=0) {
+        displayed(track,fx,parameter(track,fx,{"decay"}),r.decay*1000,"decay");
+        displayed(track,fx,parameter(track,fx,{"sustain"}),r.sustain,"sustain");
+    }
     std::string fxName=r.label.empty()?std::filesystem::path(r.path).stem().string():r.label;
     TrackFX_SetNamedConfigParm(track,fx,"renamed_name",fxName.c_str());
 }
@@ -215,11 +236,46 @@ void addPattern(MediaTrack* track,const Plan& plan) {
     for(auto& n:plan.pattern) {
         bool noSort=true;
         const double from=ppq(n.at),to=(std::max)(ppq(n.at+n.length),from+1);
-        if(!MIDI_InsertNote(take,false,false,from,to,0,n.note,100,&noSort))throw std::runtime_error("Cannot write the pattern's notes");
+        if(!MIDI_InsertNote(take,false,false,from,to,0,n.note,std::clamp(n.velocity,1,127),&noSort))throw std::runtime_error("Cannot write the pattern's notes");
     }
     MIDI_Sort(take);
     std::string name=plan.name+" pattern";
     GetSetMediaItemTakeInfo_String(take,"P_NAME",name.data(),true);
+}
+// Choke groups as a JSFX ahead of the samplers: a note-on in a group sends note-offs to the others
+// in it, and holds back the group's own note-offs so its pads play to their end unless choked.
+// Slot i is slider 2i+1 (a note, -1 for none) and 2i+2 (its group, 0 for none).
+constexpr int chokeSlots=32;
+const char* chokeName="JS:SampleLib/choke";
+void ensureChokeEffect() {
+    const auto path=std::filesystem::path(GetResourcePath())/"Effects"/"SampleLib"/"choke";
+    std::string code=chokeEffect(chokeSlots);
+    std::error_code ec;
+    if(std::filesystem::is_regular_file(path,ec)) {
+        std::ifstream in(path,std::ios::binary);
+        std::string existing((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+        if(existing==code)return;
+    }
+    std::filesystem::create_directories(path.parent_path(),ec);
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out<<code;
+    if(!out)throw std::runtime_error("Cannot write the choke effect to REAPER's Effects folder");
+}
+// The choke effect at the start of a track's chain, set to the plan's groups; none without groups.
+void addChokes(MediaTrack* track,const Plan& plan) {
+    const auto groups=chokeGroups(plan);
+    if(groups.empty())return;
+    if((int)groups.size()>chokeSlots)throw std::runtime_error("Too many pads in choke groups");
+    ensureChokeEffect();
+    const int fx=TrackFX_AddByName(track,chokeName,false,-1000);  // first in the chain
+    if(fx<0)throw std::runtime_error("REAPER could not load the choke effect");
+    TrackFX_Show(track,fx,2);
+    int slot=0;
+    for(auto& [note,group]:groups) {
+        if(!TrackFX_SetParam(track,fx,2*slot,note)||!TrackFX_SetParam(track,fx,2*slot+1,group))
+            throw std::runtime_error("Cannot set the choke groups");
+        ++slot;
+    }
 }
 MediaTrack* newTrack(const std::string& name) {
     int idx=CountTracks(nullptr);
@@ -254,6 +310,7 @@ bool Host::createInstrument(const Plan& plan,std::string& error) {
     return transaction(plan.kit?"SampleLib: create kit track":"SampleLib: create instrument",error,made,[&] {
         validatePlan(plan);
         auto* track=newTrack(plan.name.empty()?"SampleLib instrument":plan.name);made.push_back(track);
+        addChokes(track,plan);
         // Several samplers sit in one container so the chain reads as one instrument (REAPER 7+).
         int container=plan.regions.size()>1?TrackFX_AddByName(track,"Container",false,-1):-1;
         if(container>=0) {
@@ -289,6 +346,7 @@ bool Host::createKitTracks(const Plan& plan,std::string& error) {
         SetMediaTrackInfo_Value(folder,"I_FOLDERDEPTH",1);
         auto* midi=newTrack(name+" MIDI");made.push_back(midi);
         armForMidi(midi);
+        addChokes(midi,plan);
         MediaTrack* last=midi;
         for(auto& r:plan.regions) {
             auto* pad=newTrack(r.label.empty()?std::filesystem::path(r.path).stem().string():r.label);made.push_back(pad);
@@ -303,6 +361,119 @@ bool Host::createKitTracks(const Plan& plan,std::string& error) {
         addPattern(midi,plan);
         selectOnly(midi);
     });
+}
+std::string Host::projectAudioFolder(std::string& error) {
+    char project[4096]{};
+    if(!EnumProjects(-1,project,sizeof project)||!project[0]){error="Save the project first, so its audio has a folder to go in";return "";}
+    char media[4096]{};
+    GetProjectPathEx(nullptr,media,sizeof media);
+    if(!media[0]){error="REAPER gave no media folder for this project";return "";}
+    return (std::filesystem::path(media)/"SampleLib").string();
+}
+namespace {
+// Each FX on a track that holds sample files, inside containers too, by its TrackFX address.
+template<class F> void eachFX(MediaTrack* track,F&& visit) {
+    const int top=TrackFX_GetCount(track);
+    // A container's items: address 0x2000000 + offset + (i+1)*stride, nesting as REAPER documents.
+    std::function<void(int,int,int,int)> inside=[&](int address,int offset,int stride,int)->void {
+        char text[32]{};
+        if(!TrackFX_GetNamedConfigParm(track,address,"container_count",text,sizeof text))return;
+        const int count=std::atoi(text);
+        for(int i=0;i<count;++i) {
+            const int child=0x2000000+offset+(i+1)*stride;
+            visit(child);
+            inside(child,offset+(i+1)*stride,stride*(count+1),0);
+        }
+    };
+    for(int fx=0;fx<top;++fx){visit(fx);inside(fx,fx+1,top+1,0);}
+}
+std::vector<std::pair<int,std::string>> samplerFiles(MediaTrack* track,int fx) {
+    std::vector<std::pair<int,std::string>> out;
+    for(int i=0;i<128;++i) {
+        char file[4096]{};
+        const auto key="FILE"+std::to_string(i);
+        if(!TrackFX_GetNamedConfigParm(track,fx,key.c_str(),file,sizeof file)||!file[0])break;
+        out.emplace_back(i,file);
+    }
+    return out;
+}
+std::string sourceFile(PCM_source* source) {
+    if(!source)return "";
+    char type[64]{};GetMediaSourceType(source,type,sizeof type);
+    // Sections, reversed and MIDI sources are left alone.
+    const std::string t=type;
+    if(t!="WAVE"&&t!="FLAC"&&t!="MP3"&&t!="VORBIS"&&t!="OPUS"&&t!="AIFF")return "";
+    char file[4096]{};GetMediaSourceFileName(source,file,sizeof file);
+    return file;
+}
+}
+std::vector<std::string> Host::projectAudio() {
+    std::vector<std::string> out;
+    auto add=[&](const std::string& f){if(!f.empty()&&std::find(out.begin(),out.end(),f)==out.end())out.push_back(f);};
+    for(int t=0;t<CountTracks(nullptr);++t) {
+        auto* track=GetTrack(nullptr,t);
+        eachFX(track,[&](int fx){for(auto& [i,f]:samplerFiles(track,fx))add(f);});
+    }
+    for(int i=0;i<CountMediaItems(nullptr);++i) {
+        auto* item=GetMediaItem(nullptr,i);
+        for(int k=0;k<CountTakes(item);++k)if(auto* take=GetTake(item,k))add(sourceFile(GetMediaItemTake_Source(take)));
+    }
+    return out;
+}
+int Host::relinkProject(const std::map<std::string,std::string>& copies,std::string& error) {
+    int changed=0;
+    Undo_BeginBlock2(nullptr);
+    try {
+        for(int t=0;t<CountTracks(nullptr);++t) {
+            auto* track=GetTrack(nullptr,t);
+            eachFX(track,[&](int fx) {
+                auto files=samplerFiles(track,fx);
+                bool any=false;
+                for(auto& [i,f]:files)any|=copies.contains(f)&&copies.at(f)!=f;
+                if(!any)return;
+                // Loading a file can reset a sampler's settings: keep every parameter as it was.
+                std::vector<double> kept((size_t)(std::max)(0,TrackFX_GetNumParams(track,fx)));
+                for(size_t p=0;p<kept.size();++p)kept[p]=TrackFX_GetParamNormalized(track,fx,(int)p);
+                for(auto& [i,f]:files) {
+                    auto it=copies.find(f);
+                    if(it==copies.end()||it->second==f)continue;
+                    const auto key="FILE"+std::to_string(i);
+                    if(!TrackFX_SetNamedConfigParm(track,fx,key.c_str(),it->second.c_str()))throw std::runtime_error("A sampler would not take its copied file");
+                }
+                TrackFX_SetNamedConfigParm(track,fx,"DONE","");
+                for(size_t p=0;p<kept.size();++p)TrackFX_SetParamNormalized(track,fx,(int)p,kept[p]);
+                ++changed;
+            });
+        }
+        for(int i=0;i<CountMediaItems(nullptr);++i) {
+            auto* item=GetMediaItem(nullptr,i);
+            for(int k=0;k<CountTakes(item);++k) {
+                auto* take=GetTake(item,k);
+                auto* old=take?GetMediaItemTake_Source(take):nullptr;
+                auto it=copies.find(sourceFile(old));
+                if(it==copies.end()||it->second==it->first)continue;
+                auto* fresh=PCM_Source_CreateFromFile(it->second.c_str());
+                if(!fresh)throw std::runtime_error("REAPER could not open a copied file");
+                SetMediaItemTake_Source(take,fresh);
+                PCM_Source_Destroy(old);
+                ++changed;
+            }
+        }
+    } catch(const std::exception& e) {
+        error=e.what();
+        Undo_EndBlock2(nullptr,"SampleLib: use copied audio (incomplete)",-1);
+        UpdateArrange();
+        return -1;
+    }
+    Undo_EndBlock2(nullptr,"SampleLib: use copied audio",-1);
+    UpdateArrange();
+    return changed;
+}
+std::string Host::dataFolder() {
+    const auto folder=std::filesystem::path(GetResourcePath())/"Data"/"SampleLib";
+    std::error_code ec;
+    std::filesystem::create_directories(folder,ec);
+    return folder.string();
 }
 std::string Host::setting(const char* key) const {const char* v=GetExtState("SampleLibExtension",key);return v?v:"";}
 void Host::setting(const char* key,const std::string& v){SetExtState("SampleLibExtension",key,v.c_str(),true);}

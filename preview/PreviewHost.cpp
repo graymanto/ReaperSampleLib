@@ -1,3 +1,4 @@
+#include <map>
 // Stand-in for the REAPER Host so the Browser UI can be iterated on without
 // restarting REAPER. Preview plays through JUCE; track mutations are logged.
 #include "Host.h"
@@ -80,6 +81,20 @@ bool Host::createInstrument(const Plan& plan,std::string& error){
     for(auto& r:plan.regions)std::cerr<<"  "<<r.low<<"-"<<r.high<<" root "<<r.root<<" vel "<<r.lowVelocity<<"-"<<r.highVelocity<<" "<<r.path<<" ["<<r.start<<"-"<<r.end<<"]\n";
     if(!plan.pattern.empty())std::cerr<<"  pattern: "<<plan.pattern.size()<<" notes over "<<plan.patternLength<<(plan.patternInBeats?" beats\n":" s\n");
     return true;
+}
+// The preview app stands in for a saved project in a temporary folder.
+std::string Host::projectAudioFolder(std::string&){
+    return (std::filesystem::temp_directory_path()/"SampleLib preview project"/"SampleLib").string();
+}
+std::vector<std::string> Host::projectAudio(){return {};}
+std::string Host::dataFolder(){
+    auto folder=std::filesystem::temp_directory_path()/"SampleLib preview data";
+    std::error_code ec;std::filesystem::create_directories(folder,ec);
+    return folder.string();
+}
+int Host::relinkProject(const std::map<std::string,std::string>& copies,std::string&){
+    for(auto& [from,to]:copies)std::cerr<<"[preview] relink "<<from<<" -> "<<to<<"\n";
+    return (int)copies.size();
 }
 std::string Host::setting(const char* key) const {
     if(impl->settings->containsKey(key))return impl->settings->getValue(key).toStdString();

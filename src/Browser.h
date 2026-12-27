@@ -29,7 +29,12 @@ public:
     void stopPreview();
     void setDocked(bool);
     void applySettings(const juce::String& executable, const juce::String& home);
-    enum class Page { browse, instruments, kits, jam, slice };
+    // Where new tracks' audio comes from: "original" files, copies in the "project" or in the shared "pool".
+    std::string audioCopies() const { auto v = host.setting("audioCopies");return v.empty() ? "original" : v; }
+    std::string poolFolder() const { return host.setting("poolFolder"); }
+    void setAudioCopies(const std::string& where, const std::string& pool);
+    void copyProjectAudio(const std::string& where);  // copies what the open project already uses, then relinks it
+    enum class Page { browse, instruments, kits, jam, slice, map };
     void showPage(Page p) { changePage(p); }
     // Random kit from one pack (or the search results) and a jam from the loop filters.
     void suggestKit(bool fromSearch = false);
@@ -45,18 +50,19 @@ public:
         if (samples.empty()) return;
         if (action == "similar") findSimilar(samples.front());
         if (action == "slice") sliceLoop(samples.front());
+        if (action == "map") {mapTrail.clear();mapAround(samples.front());}
     }
     void typeInSearch(const juce::String& text) { query.grabKeyboardFocus();query.moveCaretToEnd();query.insertTextAtCaret(text); }
 private:
     // Channels let a mapping preview run without cancelling a search, and vice versa.
     enum class Task { search, discover, mapping, build, loadKit, kitFolders, kitRandom, jam, kitTree, facets,
-                      slice, similar, padSimilar, analyze, saved, favourite };
+                      slice, similar, padSimilar, analyze, saved, favourite, copy, map };
     struct Work { Task task; unsigned generation; Configuration cfg; std::vector<std::string> args; std::string name, candidate; bool kit = false; std::vector<Sample> kitSamples; };
     struct Reply { Work work; std::vector<Sample> samples; std::vector<Candidate> candidates; std::optional<Plan> plan; Pool pool;
                    std::vector<KitFolder> folders; std::vector<Facet> facets; std::string error;
                    std::optional<Slicing> slicing; std::vector<Similar> similar; AnalysisStatus analysis;
-                   std::vector<SavedSearch> saved; std::optional<Sample> one; };
-    static constexpr int channels = 12;
+                   std::vector<SavedSearch> saved; std::optional<Sample> one; std::vector<Copied> copies; std::optional<SoundMap> soundMap; };
+    static constexpr int channels = 14;
     static int channel(Task t) {
         switch (t) {
         case Task::search: case Task::discover: return 0;
@@ -71,6 +77,8 @@ private:
         case Task::analyze: return 9;
         case Task::saved: return 10;
         case Task::favourite: return 11;
+        case Task::copy: return 12;
+        case Task::map: return 13;
         default: return 4;
         }
     }
@@ -83,7 +91,7 @@ private:
     bool docked = false;
 
     // Header
-    juce::TextButton browseTab{"Browse"}, instrumentsTab{"Instruments"}, kitsTab{"Kits"}, jamTab{"Jam"}, sliceTab{"Slice"};
+    juce::TextButton browseTab{"Browse"}, instrumentsTab{"Instruments"}, kitsTab{"Kits"}, jamTab{"Jam"}, sliceTab{"Slice"}, mapTab{"Map"};
     ui::IconButton dockButton{"Float window", ui::Icon::undock}, settingsButton{"Settings", ui::Icon::gear};
     // Search
     juce::TextEditor query;
@@ -156,6 +164,16 @@ private:
     juce::ListBox sliceList;
     ui::ListModel sliceListModel;
     std::unique_ptr<SlicePage> slicer;
+    // Map: a sound and its neighbours on a plane; wander by moving to a neighbour, and pick sounds
+    // for pads by drawing across them.
+    juce::ListBox mapList;
+    ui::ListModel mapListModel;
+    ui::SoundMapView mapView;
+    juce::TextButton mapBack{"Back"}, mapPads{"Put on kit pads"};
+    std::vector<Sample> mapTrail;  // where the map has been, for Back
+    juce::Rectangle<int> mapInfoArea;
+    void mapAround(const Sample&, bool remember = true);
+    void mapToPads();
     // Similar sounds per sample, for "Similar sound" on pads: each use takes the next one.
     std::map<std::string, std::pair<std::vector<Sample>, size_t>> padMatches;
     std::string effectiveQuery() const;  // the words with the type and sound chips, as a search
@@ -205,6 +223,21 @@ private:
     std::thread worker;
     std::chrono::steady_clock::time_point searchAt{};
 
+    // Tracks wait for their audio to be copied when copies are on.
+    struct PendingCopy {
+        enum class Kind { create, insert, project } kind = Kind::create;
+        Plan plan;
+        bool tracks = false;
+        juce::String done;
+        std::string file;
+    };
+    std::optional<PendingCopy> pendingCopy;
+    // Makes tracks for a plan (copying its audio first when copies are on), then says done.
+    void create(Plan plan, bool tracks, const juce::String& done);
+    void finishCreate(const Plan& plan, bool tracks, const juce::String& done);
+    // copy's arguments for these files to "project" or "pool", or empty with the reason.
+    std::vector<std::string> copyArgs(const std::vector<std::string>& files, const std::string& where, std::string& error);
+    void finishCopy(const std::vector<Copied>&);
     void workerLoop();
     void schedule(Task, std::vector<std::string>, std::string name = "", std::string candidate = "", bool kit = false,
                   std::vector<Sample> kitSamples = {});

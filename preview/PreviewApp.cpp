@@ -4,7 +4,7 @@
 //   --delay MS          wait before the snapshot (default 2500, lets the CLI answer)
 //   --page NAME         start on browse, instruments, kits or jam
 //   --query TEXT        search for TEXT first
-//   --then ACTION       suggest (a random kit) or generate (a jam) once the window is up; similar or slice
+//   --then ACTION       suggest (a random kit) or generate (a jam) once the window is up; similar, slice or map
 //                       the first search result; vary the kit's pads
 //   --side NAME         Kits sidebar: samples, folders or unplaced
 //   --type TEXT         type TEXT into the search box once the catalogue has answered
@@ -47,7 +47,7 @@ public:
         if(then=="generate")window->browser.generateJam();
         // Once the search has answered: act on its first result.
         if(then=="vary")window->browser.suggestKit();
-        if(then=="similar"||then=="slice"||then=="vary")
+        if(then=="similar"||then=="slice"||then=="vary"||then=="map")
             juce::Timer::callAfterDelay(then=="vary"?3000:1500,[this,then]{if(window)window->browser.actOnFirst(then);});
         if(args.contains("--side"))window->browser.showKitSide(arg(args,"--side"));
         if(args.contains("--type"))juce::Timer::callAfterDelay(1200,[this,text=arg(args,"--type")]{if(window)window->browser.typeInSearch(text);});

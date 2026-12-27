@@ -3,6 +3,7 @@
 #include <chrono>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -19,6 +20,8 @@ struct Sample {
     std::optional<double> sliceStart, sliceEnd;
     // A slice's fade in and fade out in seconds, ending at sliceEnd; unset leaves the sampler's own.
     std::optional<double> attack, fade;
+    // A slice's decay after the fade in (seconds) to a sustain level (0–1): set to tighten a hit.
+    std::optional<double> decay, sustain;
 };
 struct Candidate {
     std::string id, name, library, mode, confidence;
@@ -35,9 +38,12 @@ struct Region {
     std::string label;          // names its track and RS5K instead of the file, e.g. a slice
     double attack = -1, release = -1;  // RS5K attack and release in seconds; negative leaves its own
     double tune = 0;                   // semitones added to bring the sample to its root, e.g. -0.12
+    double decay = -1, sustain = 0;    // RS5K decay in seconds (negative leaves its own) to sustain in dB
+    double gain = 0;                   // dB
+    int choke = 0;                     // choke group: a note in a group stops the others in it; 0 for none
 };
 // A note of a MIDI pattern: at and length in beats when the plan's pattern is in beats, else seconds.
-struct PatternNote { double at = 0, length = 0; int note = 60; };
+struct PatternNote { double at = 0, length = 0; int note = 60, velocity = 100; };
 // kit: no pitch shift and one-shot playback. layers: overlapping regions are intended.
 // gate: note-off stops the sample even without pitch shift (loops).
 struct Plan {
@@ -100,6 +106,9 @@ struct Slicing {
         bool pitchSet = false;  // its note chosen by ear rather than detected
         std::optional<double> detectedHz;
         std::optional<int> detectedPitch;
+        double tail = 0;  // where its sound ends: silence from there to the end
+        // After the fade in, the level falls over decay seconds to sustain (0–1); 1 leaves it whole.
+        double decay = -1, sustain = 1;
     };
     std::string id, name, file, mode, layout;
     double duration = 0;
@@ -107,6 +116,13 @@ struct Slicing {
     bool truncated = false, tonal = false;
     std::vector<Slice> slices;
     std::map<int, std::string> names;  // pads named by the user, by note
+    // By pad note: choke groups (1–4; hats choke each other unless changed), gain in dB, and pads
+    // whose takes become velocity layers, softest first.
+    std::map<int, int> chokes, suggestedChokes;
+    std::map<int, double> gains;
+    std::set<int> layered;
+    bool tuned = true;  // notes tuned to the nearest key; off keeps the loop's own tuning
+    std::vector<double> cuts;  // the user's own cuts, when they moved any
 };
 Slicing parseSlicing(const std::string&);
 // A slice as a sample of its own, for pads and previews.
@@ -150,6 +166,25 @@ std::string referenceTone(int note);
 std::string sliceLabel(const Slicing::Slice&);
 // Semitones that bring a slice's measured pitch to its nearest note (0 without one).
 double sliceTune(const Slicing::Slice&);
+// A slice's decay (seconds after its fade in) and sustain level (0–1, 1 for none), kept within it.
+void envelopeSlice(Slicing&, int index, double decay, double sustain);
+// Stops a slice (every slice for -1) shortly after its sound ends, with a fade over that end;
+// how many changed.
+int trimSilence(Slicing&, int index);
+// Hats choke each other: in a kit, the open hat (46) with the closed and pedal hats (42, 44); in
+// other layouts, the pads whose sound is an open hat with those that are closed hats.
+void suggestChokes(Slicing&);
+void setChoke(Slicing&, int note, int group);  // 0 takes it out of its group
+void setGain(Slicing&, int note, double db);
+void setLayered(Slicing&, int note, bool);
+int takesOf(const Slicing&, int note);  // slices that play a pad, its own included
+// A slicing with every choice made in it, to reopen the loop as it was left.
+std::string saveSlicing(const Slicing&);
+Slicing loadSlicing(const std::string&);
+// The pads as an SFZ instrument: each region plays its slice of the loop (offsets in samples at
+// rate), with its fades, envelope, tuning, gain, layers and choke groups. Sample paths are
+// relative to the SFZ's folder where they can be.
+std::string sliceSfz(const Slicing&, double rate, const std::string& sfzFolder);
 // One RS5K per slice on a pad, each playing its part of the file; with pattern, a MIDI item that
 // replays the loop from them (in beats when the loop has a tempo, so it follows the project's).
 // In the notes layout the slices are an instrument: each covers the keys halfway to the next,
@@ -161,6 +196,14 @@ Plan makeSliceInstrument(const Slicing&, int index, const std::string& name);
 struct Match { Sample sample; double similarity = 0; };
 struct Similar { std::string id, name, error; std::vector<Match> matches; };
 std::vector<Similar> parseSimilar(const std::string&);
+// A sound and its neighbours on a plane (-1..1, the seed at 0,0): sounds alike sit close.
+struct MapPoint { Sample sample; double x = 0, y = 0, similarity = 1; };
+struct SoundMap { MapPoint seed; std::vector<MapPoint> points; };
+SoundMap parseMap(const std::string&);
+// The points a drawn path passes within reach of, in the order the path reaches them, each once;
+// when more than count are near it, count of them spread evenly along it.
+std::vector<int> alongPath(const std::vector<std::pair<double, double>>& points,
+                           const std::vector<std::pair<double, double>>& path, double reach, size_t count);
 // Progress of the library's audio analysis.
 struct AnalysisStatus { int analysed = 0, failed = 0, remaining = 0, offline = 0, total = 0; };
 AnalysisStatus parseAnalysis(const std::string&);
@@ -189,4 +232,15 @@ struct GmSection { const char* title; std::vector<int> notes; };
 const std::vector<GmSection>& gmSections();
 std::optional<int> gmDrumNote(const Sample&);
 void validatePlan(const Plan&);
+// The notes in choke groups, note -> group, and the JSFX that applies them: slot i is slider
+// 2i+1 (a note, -1 for none) and slider 2i+2 (its group, 0 for none).
+std::map<int, int> chokeGroups(const Plan&);
+std::string chokeEffect(int slots);
+// Copies of sample files made by SampleLib (into a project's folder or the shared pool): where
+// each came from, where the copy is, and "copied", "existing", "inside" or "missing".
+struct Copied { std::string source, copy, status; };
+std::vector<Copied> parseCopies(const std::string&);
+std::vector<std::string> planFiles(const Plan&);  // each file a plan plays, once
+// Points a plan at the copies of its files; throws naming any file that could not be copied.
+void relinkPlan(Plan&, const std::vector<Copied>&);
 }

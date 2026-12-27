@@ -23,6 +23,15 @@ public:
     bool createInstrument(const Plan&, std::string& error);
     // A folder with a MIDI track and one track per pad, so each sound gets its own FX and pan.
     bool createKitTracks(const Plan&, std::string& error);
+    // Where copies for this project go: a SampleLib folder in its media folder. Empty, with
+    // error, when the project has not been saved.
+    std::string projectAudioFolder(std::string& error);
+    // Every file the project's samplers (in FX containers too) and audio items play.
+    std::vector<std::string> projectAudio();
+    // Points samplers and audio items at copies, in one undo step; how many were changed.
+    int relinkProject(const std::map<std::string, std::string>& copies, std::string& error);
+    // A folder of SampleLib's own in REAPER's resource folder, for files such as saved slicings.
+    std::string dataFolder();
     std::string setting(const char*) const;
     void setting(const char*, const std::string&);
 private:

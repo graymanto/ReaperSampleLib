@@ -338,10 +338,19 @@ std::vector<double> SliceView::cuts() const {
     for (auto& p : parts) out.push_back(p.start);
     return out;
 }
+double SliceView::decayOf(const Part& p) const {
+    const double body = std::max(0.0, stopOf(p) - p.start - p.attack - p.fade);
+    return p.decay >= 0 && p.sustain < .999 ? std::min(p.decay, body) : body * .35;
+}
 float SliceView::gainAt(const Part& p, double t) const {
     const double stop = stopOf(p);
     if (t < p.start || t >= stop) return 1.f;
     double gain = p.attack > 0 ? std::min(1.0, (t - p.start) / p.attack) : 1.0;
+    // Down to the sustain level over the decay, in a straight line, as RS5K draws it.
+    if (p.sustain < .999 && t > p.start + p.attack) {
+        const double d = std::max(1e-4, decayOf(p)), into = t - p.start - p.attack;
+        gain = std::min(gain, into >= d ? p.sustain : 1.0 - (1.0 - p.sustain) * into / d);
+    }
     if (p.fade > 0) gain = std::min(gain, (stop - t) / p.fade);
     return (float)std::clamp(gain, 0.0, 1.0);
 }
@@ -355,6 +364,10 @@ juce::Point<float> SliceView::gripPoint(Grip which) const {
         case Grip::attack: return {std::max(xOf(p.start + p.attack), x0 + 6.f), wave.getY() + 6.f};
         case Grip::fade: return {std::min(xOf(stopOf(p) - p.fade), xs - 15.f), wave.getY() + 6.f};
         case Grip::stop: return {xs - 4.5f, wave.getCentreY()};
+        case Grip::decay: {
+            const float top = wave.getY() + 6.f, bottom = wave.getBottom() - 2.f;
+            return {xOf(p.start + p.attack + decayOf(p)), top + (bottom - top) * (1.f - (float)p.sustain)};
+        }
         default: return {};
     }
 }
@@ -364,6 +377,7 @@ SliceView::Grip SliceView::gripAt(juce::Point<float> at) const {
     if (juce::Rectangle<float>(stop.x - 5.f, stop.y - 14.f, 10.f, 28.f).contains(at)) return Grip::stop;
     if (!fadesShown()) return Grip::none;
     if (gripPoint(Grip::fade).getDistanceFrom(at) <= 7.f) return Grip::fade;
+    if (gripPoint(Grip::decay).getDistanceFrom(at) <= 7.f) return Grip::decay;
     if (gripPoint(Grip::attack).getDistanceFrom(at) <= 7.f) return Grip::attack;
     return Grip::none;
 }
@@ -491,15 +505,24 @@ void SliceView::paint(juce::Graphics& g) {
             const double stop = stopOf(p);
             const float top = wave.getY() + 6.f, bottom = wave.getBottom() - 2.f;
             juce::Path env;
+            const float level = top + (bottom - top) * (1.f - (float)p.sustain);
             env.startNewSubPath(xOf(p.start), bottom);
             env.lineTo(xOf(p.start + p.attack), top);
-            env.lineTo(xOf(stop - p.fade), top);
+            if (p.sustain < .999) env.lineTo(xOf(p.start + p.attack + decayOf(p)), level);
+            env.lineTo(xOf(stop - p.fade), p.sustain < .999 ? level : top);
             env.lineTo(xOf(stop), bottom);
             g.setColour(ink.withAlpha(.5f));g.strokePath(env, juce::PathStrokeType(1.f));
-            for (auto which : {Grip::attack, Grip::fade}) {
+            for (auto which : {Grip::attack, Grip::decay, Grip::fade}) {
                 if (!fadesShown()) break;
                 const auto c = gripPoint(which);
-                g.setColour(which == grip ? accent : ink);g.fillEllipse(c.x - 4.5f, c.y - 4.5f, 9.f, 9.f);
+                // The decay handle is a diamond, so it reads as its own control.
+                g.setColour(which == grip ? accent : ink);
+                if (which == Grip::decay) {
+                    juce::Path d;d.addPolygon(c, 4, 5.5f, juce::MathConstants<float>::pi / 4);
+                    g.fillPath(d);g.setColour(well);g.strokePath(d, juce::PathStrokeType(1.5f));
+                    continue;
+                }
+                g.fillEllipse(c.x - 4.5f, c.y - 4.5f, 9.f, 9.f);
                 g.setColour(well);g.drawEllipse(c.x - 4.5f, c.y - 4.5f, 9.f, 9.f, 1.5f);
             }
             const auto c = gripPoint(Grip::stop);
@@ -546,7 +569,8 @@ void SliceView::mouseDown(const juce::MouseEvent& e) {
     // The selected slice's envelope handles come before the cut lines they may sit on.
     if (auto which = gripAt(e.position); which != Grip::none) {
         const auto& p = parts[(size_t)selected];
-        const double at = which == Grip::attack ? p.start + p.attack : which == Grip::fade ? stopOf(p) - p.fade : stopOf(p);
+        const double at = which == Grip::attack ? p.start + p.attack : which == Grip::fade ? stopOf(p) - p.fade
+                          : which == Grip::decay ? p.start + p.attack + decayOf(p) : stopOf(p);
         grip = which;gripOffset = xOf(at) - e.position.x;
         repaint();
         return;
@@ -572,6 +596,14 @@ void SliceView::mouseDrag(const juce::MouseEvent& e) {
         const double t = timeAt(e.position.x + gripOffset), stop = stopOf(p);
         if (grip == Grip::attack) p.attack = std::clamp(t - p.start, 0.0, std::max(0.0, stop - p.start - p.fade));
         else if (grip == Grip::fade) p.fade = std::clamp(stop - t, 0.0, std::max(0.0, stop - p.start - p.attack));
+        else if (grip == Grip::decay) {
+            // Sideways: how long it takes; up and down: the level it settles at.
+            const auto wave = waveArea();
+            const float top = wave.getY() + 6.f, bottom = wave.getBottom() - 2.f;
+            p.decay = std::clamp(t - p.start - p.attack, .001, std::max(.001, stop - p.start - p.attack - p.fade));
+            p.sustain = std::clamp(1.0 - (e.position.y - top) / std::max(1.f, bottom - top), 0.0, 1.0);
+            if (p.sustain > .97) p.sustain = 1.0;  // near the top: no decay
+        }
         else {
             // Stopping earlier shortens the fades first, the fade out before the fade in.
             p.stop = std::clamp(t, std::min(p.end, p.start + .01), p.end);
@@ -594,7 +626,7 @@ void SliceView::mouseUp(const juce::MouseEvent&) {
     if (grip != Grip::none) {
         grip = Grip::none;repaint();
         const auto& p = parts[(size_t)selected];
-        if (onShape) onShape(selected, stopOf(p), p.attack, p.fade);
+        if (onShape) onShape(selected, stopOf(p), p.attack, p.fade, p.decay, p.sustain);
         return;
     }
     if (dragging <= 0) return;
@@ -611,7 +643,7 @@ void SliceView::mouseDoubleClick(const juce::MouseEvent& e) {
         const auto& p = parts[(size_t)selected];
         if (onShape)
             onShape(selected, which == Grip::stop ? p.end : stopOf(p), which == Grip::attack ? sliceAttack : p.attack,
-                    which == Grip::fade ? sliceFade : p.fade);
+                    which == Grip::fade ? sliceFade : p.fade, which == Grip::decay ? -1.0 : p.decay, which == Grip::decay ? 1.0 : p.sustain);
         return;
     }
     if (parts.empty() || cutNear(e.position.x) > 0 || !waveArea().withTop(0).contains(e.position) || e.mods.isPopupMenu()) return;
@@ -695,4 +727,147 @@ void KeyMap::paint(juce::Graphics& g) {
     }
 }
 
+
+void SoundMapView::setMap(std::optional<SoundMap> m) {
+    current = std::move(m);picked.clear();path.clear();selected = -1;hovered = -2;busy = false;
+    repaint();
+}
+const Sample* SoundMapView::selectedSample() const {
+    if (!current) return nullptr;
+    return selected < (int)current->points.size() ? &sampleOf(selected) : nullptr;
+}
+void SoundMapView::select(int index) {
+    if (!current || index < -1 || index >= (int)current->points.size()) return;
+    selected = index;repaint();
+    if (onPlay) onPlay(sampleOf(index));
+}
+void SoundMapView::step(int dx, int dy) {
+    if (!current || current->points.empty()) return;
+    // The nearest sound in that direction, favouring ones straight ahead.
+    const auto from = where(selected);
+    int best = -2;
+    float score = 1e9f;
+    for (int i = -1; i < (int)current->points.size(); ++i) {
+        if (i == selected) continue;
+        const auto d = where(i) - from;
+        const float ahead = d.x * (float)dx + d.y * (float)dy;
+        if (ahead <= 1.f) continue;
+        const float aside = std::abs(d.x * (float)dy - d.y * (float)dx);
+        if (const float s = ahead + 2.5f * aside; s < score) {score = s;best = i;}
+    }
+    if (best >= -1) select(best);
+}
+juce::Rectangle<float> SoundMapView::plot() const {
+    auto area = getLocalBounds().toFloat().reduced(28.f, 24.f);
+    const float side = std::min(area.getWidth(), area.getHeight());
+    // Wider than tall: use the width too, so the sounds spread out.
+    return area.withSizeKeepingCentre(std::min(area.getWidth(), side * 1.6f), side);
+}
+juce::Point<float> SoundMapView::where(double x, double y) const {
+    const auto p = plot();
+    return {p.getCentreX() + (float)x * p.getWidth() / 2.f, p.getCentreY() - (float)y * p.getHeight() / 2.f};
+}
+juce::Point<float> SoundMapView::where(int index) const {
+    if (!current) return {};
+    const auto& m = index < 0 ? current->seed : current->points[(size_t)index];
+    return where(m.x, m.y);
+}
+int SoundMapView::at(juce::Point<float> p) const {
+    if (!current) return -2;
+    int best = -2;
+    float distance = 9.f;
+    for (int i = -1; i < (int)current->points.size(); ++i)
+        if (const float d = where(i).getDistanceFrom(p); d < distance) {distance = d;best = i;}
+    return best;
+}
+void SoundMapView::paint(juce::Graphics& g) {
+    using namespace colour;
+    g.setColour(well);g.fillRoundedRectangle(getLocalBounds().toFloat(), 10.f);
+    const auto p = plot();
+    // Rings around the seed: how far from it a sound is.
+    g.setColour(hairline);
+    for (float r : {.33f, .66f, 1.f})
+        g.drawEllipse(juce::Rectangle<float>(p.getWidth() * r, p.getHeight() * r).withCentre(p.getCentre()), 1.f);
+    if (!current) {
+        g.setColour(busy ? faint : muted);g.setFont(font(13.f));
+        g.drawText(busy ? "Placing the sounds\xe2\x80\xa6"_u : message.isNotEmpty() ? message : juce::String("Choose a sound to map the sounds around it"),
+                   getLocalBounds().reduced(20), juce::Justification::centred, true);
+        return;
+    }
+    const float alpha = busy ? .35f : 1.f;
+    // The drawn line, then the sounds, the picked ones numbered in order.
+    if (path.size() > 1) {
+        juce::Path line;line.startNewSubPath(path.front());
+        for (auto& q : path) line.lineTo(q);
+        g.setColour(accent.withAlpha(.5f));g.strokePath(line, juce::PathStrokeType(2.f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    for (int i = (int)current->points.size() - 1; i >= -1; --i) {
+        const auto c = where(i);
+        const auto& s = sampleOf(i);
+        const auto colour = soundColour(s.instrument) == faint ? muted : soundColour(s.instrument);
+        const float r = i < 0 ? 8.f : 4.5f;
+        g.setColour(colour.withAlpha(alpha * (s.file.empty() ? .35f : .9f)));
+        g.fillEllipse(c.x - r, c.y - r, r * 2, r * 2);
+        if (i < 0) {g.setColour(ink.withAlpha(alpha));g.drawEllipse(c.x - r - 3.f, c.y - r - 3.f, r * 2 + 6.f, r * 2 + 6.f, 1.5f);}
+        if (i == selected) {g.setColour(ink);g.drawEllipse(c.x - r - 2.5f, c.y - r - 2.5f, r * 2 + 5.f, r * 2 + 5.f, 1.5f);}
+    }
+    g.setFont(font(10.f, true));
+    for (size_t k = 0; k < picked.size(); ++k) {
+        const auto c = where(picked[k]);
+        const auto badge = juce::Rectangle<float>(16.f, 14.f).withCentre(c.translated(0, -12.f));
+        g.setColour(accent);g.fillRoundedRectangle(badge, 4.f);
+        g.setColour(well);g.drawText(juce::String((int)k + 1), badge, juce::Justification::centred, false);
+    }
+    // The name of the sound under the pointer, or of the selected one.
+    const int labelled = hovered >= -1 ? hovered : selected;
+    if (labelled >= -1 && labelled < (int)current->points.size()) {
+        const auto c = where(labelled);
+        const auto& s = sampleOf(labelled);
+        juce::String label = text(s.name);
+        if (labelled >= 0) label << "  " << juce::roundToInt(current->points[(size_t)labelled].similarity * 100) << "%";
+        g.setFont(font(12.f, true));
+        const float w = (float)juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), label) + 16.f;
+        auto box = juce::Rectangle<float>(w, 22.f).withCentre(c.translated(0, 20.f));
+        box = box.constrainedWithin(getLocalBounds().toFloat().reduced(4.f));
+        g.setColour(panel.withAlpha(.95f));g.fillRoundedRectangle(box, 6.f);
+        g.setColour(ink);g.drawText(label, box, juce::Justification::centred, false);
+    }
+}
+void SoundMapView::mouseMove(const juce::MouseEvent& e) {
+    const int h = at(e.position);
+    setMouseCursor(h >= -1 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::CrosshairCursor);
+    if (h != hovered) {hovered = h;repaint();}
+}
+void SoundMapView::mouseDown(const juce::MouseEvent& e) {
+    if (!current || busy) return;
+    const int h = at(e.position);
+    if (e.mods.isPopupMenu()) {
+        if (h >= -1) {selected = h;repaint();if (onMenu) onMenu(sampleOf(h));}
+        return;
+    }
+    drawing = false;path = {e.position};
+    if (h >= -1) select(h);
+}
+void SoundMapView::mouseDrag(const juce::MouseEvent& e) {
+    if (!current || busy || path.empty()) return;
+    if (!drawing && e.getDistanceFromDragStart() < 8) return;
+    drawing = true;
+    if (path.back().getDistanceFrom(e.position) >= 3.f) path.push_back(e.position);
+    repaint();
+}
+void SoundMapView::mouseUp(const juce::MouseEvent&) {
+    if (!current || !drawing) {path.clear();return;}
+    drawing = false;
+    // Sounds within 14 pixels of the line, at most 16 (a bank of pads).
+    std::vector<std::pair<double, double>> points, line;
+    for (int i = 0; i < (int)current->points.size(); ++i) {const auto c = where(i);points.emplace_back(c.x, c.y);}
+    for (auto& q : path) line.emplace_back(q.x, q.y);
+    picked = alongPath(points, line, 14.0, 16);
+    repaint();
+    if (onPicked) onPicked(picked);
+}
+void SoundMapView::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (!current || busy) return;
+    if (const int h = at(e.position); h >= 0 && onSeed) onSeed(sampleOf(h));
+}
 }

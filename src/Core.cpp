@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -167,6 +168,59 @@ std::vector<Candidate> parseCandidates(const std::string& raw) {
     }
     return result;
 }
+std::map<int,int> chokeGroups(const Plan& plan) {
+    std::map<int,int> groups;
+    for(auto& r:plan.regions)if(r.choke>0)for(int n=r.low;n<=r.high;++n)groups[n]=r.choke;
+    return groups;
+}
+std::string chokeEffect(int slots) {
+    // A note-on in a group sends note-offs to the group's other notes; the group's own note-offs
+    // are held back, so its pads play to their end unless choked.
+    std::string code="desc:SampleLib choke groups\n//tags: MIDI processing drums\n";
+    for(int i=0;i<slots;++i) {
+        code+="slider"+std::to_string(2*i+1)+":-1<-1,127,1>-Note "+std::to_string(i+1)+"\n";
+        code+="slider"+std::to_string(2*i+2)+":0<0,4,1>-Group "+std::to_string(i+1)+"\n";
+    }
+    code+="in_pin:none\nout_pin:none\n"
+          "@init\nmemset(0,0,128);\n"
+          "@slider\nmemset(0,0,128);\ni=0;\nloop("+std::to_string(slots)+",\n"
+          "  n=slider(1+i*2); g=slider(2+i*2);\n"
+          "  n>=0 && n<128 && g>0 ? 0[n]=g;\n"
+          "  i+=1;\n);\n"
+          "@block\n"
+          "while(midirecv(ofs,m1,m2,m3)) (\n"
+          "  s=m1&0xF0; c=m1&0x0F; g=(s==0x80||s==0x90) ? 0[m2] : 0;\n"
+          "  s==0x90 && m3>0 && g>0 ? (\n"
+          "    n=0; loop(128, n!=m2 && 0[n]==g ? midisend(ofs,0x80|c,n,0); n+=1;);\n"
+          "    midisend(ofs,m1,m2,m3);\n"
+          "  ) : g==0 ? midisend(ofs,m1,m2,m3);\n"
+          ");\n";
+    return code;
+}
+std::vector<Copied> parseCopies(const std::string& raw) {
+    auto j=json::parse(raw);
+    if(!j.is_array())throw std::runtime_error("Unexpected reply to copy");
+    std::vector<Copied> out;
+    for(auto& x:j) {
+        Copied c{x.at("source").get<std::string>(),x.value("copy",json()).is_string()?x["copy"].get<std::string>():"",x.at("status").get<std::string>()};
+        if(c.status!="missing"&&c.copy.empty())throw std::runtime_error("Unexpected reply to copy");
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+std::vector<std::string> planFiles(const Plan& plan) {
+    std::vector<std::string> out;
+    for(auto& r:plan.regions)if(!r.path.empty()&&std::find(out.begin(),out.end(),r.path)==out.end())out.push_back(r.path);
+    return out;
+}
+void relinkPlan(Plan& plan,const std::vector<Copied>& copies) {
+    for(auto& r:plan.regions) {
+        auto it=std::find_if(copies.begin(),copies.end(),[&](const Copied& c){return c.source==r.path;});
+        if(it==copies.end()||it->status=="missing")
+            throw std::runtime_error("Could not copy "+std::filesystem::path(r.path).filename().string());
+        r.path=it->copy;
+    }
+}
 Plan parsePlan(const std::string& raw,std::string name,bool kit) {
     auto j=json::parse(raw);
     Plan p{std::move(name),{},kit};
@@ -286,6 +340,17 @@ std::vector<Facet> matchFacets(const std::vector<Facet>& facets,const std::strin
     for(auto& [rank,i]:ranked){if(out.size()>=limit)break;out.push_back(facets[i]);}
     return out;
 }
+namespace {
+// A sample's fades and envelope on its region; sustain from a level to dB.
+void shapeRegion(Region& r,const Sample& s) {
+    if(s.attack)r.attack=*s.attack;
+    if(s.fade)r.release=*s.fade;
+    if(s.decay&&s.sustain&&*s.sustain<.999) {
+        r.decay=*s.decay;
+        r.sustain=*s.sustain<=1e-6?-120.0:20*std::log10(*s.sustain);
+    }
+}
+}
 Plan makeKit(const std::vector<std::pair<int,Sample>>& pads,std::string name,bool gate) {
     Plan p{std::move(name),{},true}; std::set<int> notes;
     p.gate=gate;
@@ -297,10 +362,12 @@ Plan makeKit(const std::vector<std::pair<int,Sample>>& pads,std::string name,boo
             r.end=std::clamp(*s.sliceEnd / *s.duration,0.0,1.0);
             r.label=s.name;
         }
-        if(s.attack)r.attack=*s.attack;
-        if(s.fade)r.release=*s.fade;
+        shapeRegion(r,s);
         p.regions.push_back(r);
     }
+    // Hats choke each other: an open hat stops when a closed or pedal hat plays.
+    if(!gate&&notes.contains(46)&&(notes.contains(42)||notes.contains(44)))
+        for(auto& r:p.regions)if(r.low==42||r.low==44||r.low==46)r.choke=1;
     validatePlan(p); return p;
 }
 Slicing parseSlicing(const std::string& raw) {
@@ -326,9 +393,11 @@ Slicing parseSlicing(const std::string& raw) {
         if(s.end<=s.start)throw std::runtime_error("SampleLib returned an empty slice");
         // Short slices: the default fades take no more than the slice.
         s.stop=s.end;s.attack=std::min(sliceAttack,(s.end-s.start)/4);s.fade=std::min(sliceFade,(s.end-s.start)/4);
+        s.tail=std::clamp(number<double>(x,"tail").value_or(s.end),s.start,s.end);
         out.slices.push_back(std::move(s));
     }
     if(out.duration<=0)throw std::runtime_error("SampleLib returned slices without the loop's length");
+    suggestChokes(out);
     return out;
 }
 std::string sliceLabel(const Slicing::Slice& slice) {
@@ -361,6 +430,7 @@ Sample sliceSample(const Sample& loop,const Slicing& slicing,const Slicing::Slic
     s.duration=slicing.duration;  // of the file: slice bounds are fractions of it
     s.sliceStart=slice.start;s.sliceEnd=slice.stop>slice.start?slice.stop:slice.end;
     s.attack=slice.attack;s.fade=slice.fade;
+    if(slice.sustain<.999&&slice.decay>=0){s.decay=slice.decay;s.sustain=slice.sustain;}
     return s;
 }
 namespace {
@@ -394,6 +464,7 @@ void removePad(Slicing& s,int note) {
         if(x.note==note)x.note.reset();
         if(x.plays==note)x.plays=-1;
     }
+    s.names.erase(note);s.chokes.erase(note);s.gains.erase(note);s.layered.erase(note);
 }
 void restoreSlice(Slicing& s,int index) {
     auto& slice=sliceAt(s,index);
@@ -402,10 +473,11 @@ void restoreSlice(Slicing& s,int index) {
 }
 void restoreSlices(Slicing& s) {
     for(auto& x:s.slices){x.note=x.suggestedNote;x.plays=x.suggestedPlays;}
-    s.names.clear();
+    s.names.clear();s.gains.clear();s.layered.clear();
+    suggestChokes(s);
 }
 bool slicesEdited(const Slicing& s) {
-    return !s.names.empty()||std::any_of(s.slices.begin(),s.slices.end(),[](auto& x){return x.note!=x.suggestedNote||x.plays!=x.suggestedPlays;});
+    return !s.names.empty()||!s.gains.empty()||!s.layered.empty()||s.chokes!=s.suggestedChokes||std::any_of(s.slices.begin(),s.slices.end(),[](auto& x){return x.note!=x.suggestedNote||x.plays!=x.suggestedPlays;});
 }
 void carryEdits(Slicing& fresh,const Slicing& before) {
     if(fresh.layout!=before.layout||fresh.id!=before.id||!slicesEdited(before))return;
@@ -429,6 +501,12 @@ void carryEdits(Slicing& fresh,const Slicing& before) {
     for(auto& old:before.slices)
         if(auto* m=match(old);m&&!m->note)m->plays=pad(old.plays);
     for(auto& [note,name]:before.names)if(pads.contains(note))fresh.names[note]=name;
+    for(auto& [note,db]:before.gains)if(pads.contains(note))fresh.gains[note]=db;
+    for(int note:before.layered)if(pads.contains(note))fresh.layered.insert(note);
+    if(before.chokes!=before.suggestedChokes) {
+        fresh.chokes.clear();
+        for(auto& [note,group]:before.chokes)if(pads.contains(note))fresh.chokes[note]=group;
+    }
 }
 void shapeSlice(Slicing& s,int index,double stop,double attack,double fade) {
     auto& x=sliceAt(s,index);
@@ -439,7 +517,7 @@ void shapeSlice(Slicing& s,int index,double stop,double attack,double fade) {
 }
 bool shaped(const Slicing::Slice& x) {
     const double length=x.end-x.start;
-    return x.stop<x.end-1e-6||std::abs(x.attack-std::min(sliceAttack,length/4))>1e-6||std::abs(x.fade-std::min(sliceFade,length/4))>1e-6;
+    return x.stop<x.end-1e-6||x.sustain<.999||std::abs(x.attack-std::min(sliceAttack,length/4))>1e-6||std::abs(x.fade-std::min(sliceFade,length/4))>1e-6;
 }
 void carryShapes(Slicing& fresh,const Slicing& before) {
     if(fresh.id!=before.id)return;
@@ -448,7 +526,10 @@ void carryShapes(Slicing& fresh,const Slicing& before) {
         for(auto& x:fresh.slices) {
             if(std::abs(x.start-old.start)>.003)continue;
             // Stopped short: the same stop when the slice still reaches it. Otherwise to its new end.
-            if(shaped(old))shapeSlice(fresh,x.index,old.stop<old.end-1e-6?old.stop:x.end,old.attack,old.fade);
+            if(shaped(old)) {
+                shapeSlice(fresh,x.index,old.stop<old.end-1e-6?old.stop:x.end,old.attack,old.fade);
+                envelopeSlice(fresh,x.index,old.decay,old.sustain);
+            }
             if(old.pitchSet)setPitch(fresh,x.index,old.pitch);
             break;
         }
@@ -502,9 +583,11 @@ void movePad(Slicing& s,int from,int to) {
     // Swap the two notes everywhere: the pads, what plays them, their names.
     auto swap=[&](int n){return n==from?to:n==to?from:n;};
     for(auto& x:s.slices){if(x.note)x.note=swap(*x.note);if(x.plays>=0)x.plays=swap(x.plays);}
-    std::map<int,std::string> names;
-    for(auto& [n,name]:s.names)names[swap(n)]=name;
-    s.names=std::move(names);
+    auto moved=[&](auto& map){std::decay_t<decltype(map)> out;for(auto& [n,v]:map)out[swap(n)]=v;map=std::move(out);};
+    moved(s.names);moved(s.chokes);moved(s.gains);
+    std::set<int> layered;
+    for(int n:s.layered)layered.insert(swap(n));
+    s.layered=std::move(layered);
 }
 void namePad(Slicing& s,int note,const std::string& name) {
     if(name.empty())s.names.erase(note);else s.names[note]=name;
@@ -560,8 +643,7 @@ Plan sliceInstrument(const std::vector<std::pair<int,Sample>>& pads,const std::v
         r.start=std::clamp(*s.sliceStart / *s.duration,0.0,1.0);
         r.end=std::clamp(*s.sliceEnd / *s.duration,0.0,1.0);
         r.label=s.name;
-        if(s.attack)r.attack=*s.attack;
-        if(s.fade)r.release=*s.fade;
+        shapeRegion(r,s);
         r.tune=tunes[i];
         p.regions.push_back(r);
     }
@@ -573,7 +655,7 @@ Plan makeSliceInstrument(const Slicing& slicing,int index,const std::string& nam
     Sample loop;loop.file=slicing.file;loop.name=slicing.name;loop.id=slicing.id;
     const auto& slice=slicing.slices[(size_t)index];
     const int root=slice.pitch.value_or(60);
-    return sliceInstrument({{root,sliceSample(loop,slicing,slice)}},{slice.pitch?sliceTune(slice):0.0},name);
+    return sliceInstrument({{root,sliceSample(loop,slicing,slice)}},{slice.pitch&&slicing.tuned?sliceTune(slice):0.0},name);
 }
 Plan makeSliceKit(const Slicing& slicing,const std::string& name,bool pattern) {
     Sample loop;loop.file=slicing.file;loop.name=slicing.name;loop.id=slicing.id;
@@ -586,11 +668,44 @@ Plan makeSliceKit(const Slicing& slicing,const std::string& name,bool pattern) {
     for(auto* slice:sources) {
         pads.emplace_back(*slice->note,sliceSample(loop,slicing,*slice));
         // Tuned only where it sits on its own pitch: moved by hand to another note, it plays as it is.
-        tunes.push_back(slice->pitch==slice->note?sliceTune(*slice):0.0);
+        tunes.push_back(slicing.tuned&&slice->pitch==slice->note?sliceTune(*slice):0.0);
     }
     if(pads.empty())throw std::runtime_error("No slices are on pads");
     const bool instrument=slicing.layout=="notes";
     auto plan=instrument?sliceInstrument(pads,tunes,name):makeKit(pads,name);
+    // Regions follow the pads in note order: each takes its pad's choke group and gain, and a
+    // layered pad becomes one region per take, softest on the lowest velocities.
+    std::map<int,int> velocity;  // slice index -> the velocity that plays its layer
+    std::vector<Region> regions;
+    for(size_t i=0;i<sources.size();++i) {
+        const int note=*sources[i]->note;
+        auto r=plan.regions[i];
+        r.choke=slicing.chokes.contains(note)?slicing.chokes.at(note):0;
+        r.gain=slicing.gains.contains(note)?slicing.gains.at(note):0;
+        std::vector<const Slicing::Slice*> takes;
+        if(slicing.layered.contains(note))
+            for(auto& x:slicing.slices)if(x.plays==note||x.note==note)takes.push_back(&x);
+        if(takes.size()<2){regions.push_back(r);continue;}
+        std::stable_sort(takes.begin(),takes.end(),[](auto* a,auto* b){return a->level<b->level;});
+        if(takes.size()>8)takes.erase(takes.begin(),takes.end()-8);  // the loudest eight
+        const int k=(int)takes.size();
+        for(int b=0;b<k;++b) {
+            auto layer=r;
+            const auto sample=sliceSample(loop,slicing,*takes[(size_t)b]);
+            layer.start=std::clamp(*sample.sliceStart/slicing.duration,0.0,1.0);
+            layer.end=std::clamp(*sample.sliceEnd/slicing.duration,0.0,1.0);
+            layer.label=sample.name;
+            layer.attack=-1;layer.release=-1;layer.decay=-1;layer.sustain=0;
+            shapeRegion(layer,sample);
+            layer.tune=instrument&&slicing.tuned&&takes[(size_t)b]->pitch==note?sliceTune(*takes[(size_t)b]):0.0;
+            layer.lowVelocity=1+b*127/k;layer.highVelocity=(b+1)*127/k;
+            velocity[takes[(size_t)b]->index]=(layer.lowVelocity+layer.highVelocity+1)/2;
+            regions.push_back(layer);
+        }
+        plan.layers=true;
+    }
+    plan.regions=std::move(regions);
+    validatePlan(plan);
     if(!pattern)return plan;
     // In beats when the loop has a tempo, so the pattern follows the project's; else in seconds.
     const bool beats=slicing.bpm&&*slicing.bpm>0&&std::all_of(slicing.slices.begin(),slicing.slices.end(),[](auto& s){return s.beat.has_value();});
@@ -604,9 +719,128 @@ Plan makeSliceKit(const Slicing& slicing,const std::string& name,bool pattern) {
         const double at=beats?*slice.beat:slice.start;
         // An instrument stops on note-off, so its notes last as long as the slice sounds.
         const double length=(instrument?slice.stop:slice.end)-slice.start;
-        plan.pattern.push_back({at,std::max(0.01,length*scale),slice.plays});
+        plan.pattern.push_back({at,std::max(0.01,length*scale),slice.plays,velocity.contains(slice.index)?velocity.at(slice.index):100});
     }
     return plan;
+}
+void envelopeSlice(Slicing& s,int index,double decay,double sustain) {
+    auto& x=sliceAt(s,index);
+    x.sustain=std::clamp(sustain,0.0,1.0);
+    x.decay=x.sustain>=.999?-1:std::clamp(decay,.001,std::max(.001,x.stop-x.start-x.attack));
+}
+int trimSilence(Slicing& s,int index) {
+    int changed=0;
+    for(auto& x:s.slices) {
+        if(index>=0&&x.index!=index)continue;
+        // A little past the end of its sound, so the tail's last ring is kept; a fade over it.
+        const double stop=std::min(x.end,x.tail+.01);
+        if(stop>=x.stop-.005)continue;
+        const double fade=std::max(x.fade,std::min(.01,(stop-x.start)/4));
+        shapeSlice(s,x.index,stop,x.attack,fade);
+        ++changed;
+    }
+    return changed;
+}
+void suggestChokes(Slicing& s) {
+    std::map<int,int> chokes;
+    std::set<int> closed,open;
+    for(auto& x:s.slices) {
+        if(!x.note)continue;
+        if(s.layout=="kit") {
+            if(*x.note==46)open.insert(46);
+            if(*x.note==42||*x.note==44)closed.insert(*x.note);
+        } else if(x.kind=="open hat")open.insert(*x.note);
+        else if(x.kind=="hat")closed.insert(*x.note);
+    }
+    if(!open.empty()&&!closed.empty()) {
+        for(int n:open)chokes[n]=1;
+        for(int n:closed)chokes[n]=1;
+    }
+    s.chokes=s.suggestedChokes=chokes;
+}
+void setChoke(Slicing& s,int note,int group) {
+    if(group<0||group>4)throw std::runtime_error("Choke groups are 1–4");
+    if(group==0)s.chokes.erase(note);else s.chokes[note]=group;
+}
+void setGain(Slicing& s,int note,double db) {
+    if(std::abs(db)<1e-3)s.gains.erase(note);else s.gains[note]=std::clamp(db,-60.0,12.0);
+}
+void setLayered(Slicing& s,int note,bool on) {
+    if(on)s.layered.insert(note);else s.layered.erase(note);
+}
+int takesOf(const Slicing& s,int note) {
+    return (int)std::count_if(s.slices.begin(),s.slices.end(),[&](auto& x){return x.note==note||(!x.note&&x.plays==note);});
+}
+std::string saveSlicing(const Slicing& s) {
+    json slices=json::array();
+    auto opt=[](const auto& v)->json{return v?json(*v):json();};
+    for(auto& x:s.slices)
+        slices.push_back({{"index",x.index},{"start",x.start},{"end",x.end},{"level",x.level},{"beat",opt(x.beat)},{"hz",opt(x.hz)},
+                          {"pitch",opt(x.pitch)},{"kind",x.kind},{"note",opt(x.note)},{"plays",x.plays},{"suggestedNote",opt(x.suggestedNote)},
+                          {"suggestedPlays",x.suggestedPlays},{"stop",x.stop},{"attack",x.attack},{"fade",x.fade},{"pitchSet",x.pitchSet},
+                          {"detectedHz",opt(x.detectedHz)},{"detectedPitch",opt(x.detectedPitch)},{"tail",x.tail},{"decay",x.decay},{"sustain",x.sustain}});
+    auto byNote=[](const auto& map){json out=json::object();for(auto& [n,v]:map)out[std::to_string(n)]=v;return out;};
+    return json{{"version",1},{"id",s.id},{"name",s.name},{"file",s.file},{"mode",s.mode},{"layout",s.layout},{"duration",s.duration},
+                {"bpm",opt(s.bpm)},{"beats",opt(s.beats)},{"truncated",s.truncated},{"tonal",s.tonal},{"slices",slices},
+                {"names",byNote(s.names)},{"chokes",byNote(s.chokes)},{"suggestedChokes",byNote(s.suggestedChokes)},{"gains",byNote(s.gains)},
+                {"layered",s.layered},{"tuned",s.tuned},{"cuts",s.cuts}}.dump();
+}
+Slicing loadSlicing(const std::string& raw) {
+    auto j=json::parse(raw);
+    if(!j.is_object()||j.value("version",0)!=1||!j.contains("slices")||!j["slices"].is_array())throw std::runtime_error("Not a saved slicing");
+    Slicing s;
+    s.id=str(j,"id");s.name=str(j,"name");s.file=str(j,"file");s.mode=str(j,"mode");s.layout=str(j,"layout");
+    s.duration=number<double>(j,"duration").value_or(0);s.bpm=number<double>(j,"bpm");s.beats=number<double>(j,"beats");
+    s.truncated=j.value("truncated",false);s.tonal=j.value("tonal",false);s.tuned=j.value("tuned",true);
+    for(auto& x:j["slices"]) {
+        Slicing::Slice c;
+        c.index=x.at("index").get<int>();c.start=x.at("start").get<double>();c.end=x.at("end").get<double>();
+        c.level=number<double>(x,"level").value_or(0);c.beat=number<double>(x,"beat");c.hz=number<double>(x,"hz");
+        c.pitch=number<int>(x,"pitch");c.kind=str(x,"kind");c.note=number<int>(x,"note");c.plays=number<int>(x,"plays").value_or(-1);
+        c.suggestedNote=number<int>(x,"suggestedNote");c.suggestedPlays=number<int>(x,"suggestedPlays").value_or(-1);
+        c.stop=number<double>(x,"stop").value_or(c.end);c.attack=number<double>(x,"attack").value_or(sliceAttack);
+        c.fade=number<double>(x,"fade").value_or(sliceFade);c.pitchSet=x.value("pitchSet",false);
+        c.detectedHz=number<double>(x,"detectedHz");c.detectedPitch=number<int>(x,"detectedPitch");
+        c.tail=number<double>(x,"tail").value_or(c.end);c.decay=number<double>(x,"decay").value_or(-1);c.sustain=number<double>(x,"sustain").value_or(1);
+        if(c.end<=c.start||c.index!=(int)s.slices.size())throw std::runtime_error("Not a saved slicing");
+        s.slices.push_back(c);
+    }
+    auto notes=[&](const char* key,auto& map) {
+        if(!j.contains(key)||!j[key].is_object())return;
+        for(auto& [n,v]:j[key].items())map[std::stoi(n)]=v.get<typename std::decay_t<decltype(map)>::mapped_type>();
+    };
+    notes("names",s.names);notes("chokes",s.chokes);notes("suggestedChokes",s.suggestedChokes);notes("gains",s.gains);
+    if(j.contains("layered")&&j["layered"].is_array())for(auto& n:j["layered"])s.layered.insert(n.get<int>());
+    if(j.contains("cuts")&&j["cuts"].is_array())for(auto& c:j["cuts"])s.cuts.push_back(c.get<double>());
+    if(s.duration<=0||s.slices.empty())throw std::runtime_error("Not a saved slicing");
+    return s;
+}
+std::string sliceSfz(const Slicing& slicing,double rate,const std::string& sfzFolder) {
+    if(rate<=0)throw std::runtime_error("The loop's sample rate is not known");
+    const auto plan=makeSliceKit(slicing,slicing.name,false);
+    std::error_code ec;
+    auto path=std::filesystem::path(slicing.file);
+    auto relative=std::filesystem::relative(path,sfzFolder,ec);
+    std::string sample=(ec||relative.empty()?path:relative).generic_string();
+    auto fixed=[](double v,int places){std::ostringstream o;o.setf(std::ios::fixed);o.precision(places);o<<v;return o.str();};
+    std::ostringstream out;
+    out<<"// "<<slicing.name<<", sliced by SampleLib\n";
+    out<<"<control>\n<global> "<<(plan.kit?"loop_mode=one_shot":"loop_mode=no_loop")<<"\n";
+    for(auto& r:plan.regions) {
+        const auto frames=(long long)std::llround(slicing.duration*rate);
+        out<<"<region> sample="<<sample<<" offset="<<std::llround(r.start*frames)<<" end="<<std::max(0LL,std::llround(r.end*frames)-1);
+        if(r.low==r.high)out<<" key="<<r.low;
+        else out<<" lokey="<<r.low<<" hikey="<<r.high<<" pitch_keycenter="<<r.root;
+        if(r.lowVelocity>1||r.highVelocity<127)out<<" lovel="<<r.lowVelocity<<" hivel="<<r.highVelocity;
+        if(std::abs(r.tune)>1e-4)out<<" tune="<<std::lround(r.tune*100);
+        if(r.attack>=0)out<<" ampeg_attack="<<fixed(r.attack,4);
+        if(r.release>=0)out<<" ampeg_release="<<fixed(r.release,4);
+        if(r.decay>=0)out<<" ampeg_decay="<<fixed(r.decay,4)<<" ampeg_sustain="<<fixed(100*std::pow(10.0,r.sustain/20),2);
+        if(std::abs(r.gain)>1e-3)out<<" volume="<<fixed(r.gain,1);
+        if(r.choke>0)out<<" group="<<r.choke<<" off_by="<<r.choke;
+        out<<"\n";
+    }
+    return out.str();
 }
 std::vector<Similar> parseSimilar(const std::string& raw) {
     auto j=json::parse(raw);
@@ -619,6 +853,41 @@ std::vector<Similar> parseSimilar(const std::string& raw) {
                 if(m.contains("sample"))s.matches.push_back({sample(m["sample"]),number<double>(m,"similarity").value_or(0)});
         out.push_back(std::move(s));
     }
+    return out;
+}
+SoundMap parseMap(const std::string& raw) {
+    auto j=json::parse(raw);
+    if(!j.is_object()||!j.contains("seed")||!j.contains("points")||!j["points"].is_array())throw std::runtime_error("Expected a SampleLib map");
+    auto point=[](const json& p){
+        if(!p.contains("sample"))throw std::runtime_error("Expected a SampleLib map");
+        return MapPoint{sample(p["sample"]),std::clamp(number<double>(p,"x").value_or(0),-1.0,1.0),
+                        std::clamp(number<double>(p,"y").value_or(0),-1.0,1.0),number<double>(p,"similarity").value_or(1)};
+    };
+    SoundMap m{point(j["seed"]),{}};
+    for(auto& p:j["points"])m.points.push_back(point(p));
+    return m;
+}
+std::vector<int> alongPath(const std::vector<std::pair<double,double>>& points,const std::vector<std::pair<double,double>>& path,double reach,size_t count) {
+    if(path.empty()||count==0)return {};
+    // Each point's nearest place on the path, as a distance along it.
+    std::vector<std::pair<double,int>> near;
+    for(size_t i=0;i<points.size();++i) {
+        const auto [px,py]=points[i];
+        double best=std::hypot(px-path[0].first,py-path[0].second),at=0,walked=0;
+        for(size_t k=1;k<path.size();++k) {
+            const auto [ax,ay]=path[k-1];const auto [bx,by]=path[k];
+            const double dx=bx-ax,dy=by-ay,length=std::hypot(dx,dy);
+            const double t=length>0?std::clamp(((px-ax)*dx+(py-ay)*dy)/(length*length),0.0,1.0):0.0;
+            const double d=std::hypot(px-(ax+t*dx),py-(ay+t*dy));
+            if(d<best){best=d;at=walked+t*length;}
+            walked+=length;
+        }
+        if(best<=reach)near.emplace_back(at,(int)i);
+    }
+    std::stable_sort(near.begin(),near.end());
+    std::vector<int> out;
+    if(near.size()<=count){for(auto& [at,i]:near)out.push_back(i);return out;}
+    for(size_t k=0;k<count;++k)out.push_back(near[k*(near.size()-1)/std::max<size_t>(1,count-1)].second);
     return out;
 }
 AnalysisStatus parseAnalysis(const std::string& raw) {

@@ -57,11 +57,21 @@ private:
     juce::String whatOf(const Slicing::Slice&) const;  // "Kick", or a note's name "C3"
     juce::Colour colourOf(const Slicing::Slice&) const;
     void makeInstrument(int index);
+    // Each loop's slicing is kept as it was left, and reopened with the loop.
+    std::string savedPath(const std::string& id);
+    void save();
+    bool restore();
+    void startOver();
+    void saveSfz();
+    void trim(int index);  // -1: every slice
     juce::String padName(int note) const;
     juce::String kitName() const;
 
     Host& host;
+    juce::AudioFormatManager& formats;
     ui::SliceView view;
+    juce::TextButton tuneToggle{"Tune notes"};  // Notes: tune each note to its key, or keep the loop's tuning
+    std::unique_ptr<juce::FileChooser> chooser;
     juce::TextButton hitsMode{"Hits"}, gridMode{"Grid"}, everyLayout{"Every slice"}, soundsLayout{"Sounds"}, notesLayout{"Notes"},
         kitLayout{"Kit"};
     juce::Slider sensitivity, distinct;  // distinct: how readily slices count as different sounds

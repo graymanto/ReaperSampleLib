@@ -108,33 +108,64 @@ const juce::StringArray& keyNames() {
 class SettingsPanel final : public juce::Component {
 public:
     SettingsPanel(Browser& b, const Configuration& cfg) : owner(b) {
-        for (auto* e : {&executable, &home}) {addAndMakeVisible(*e);e->setFont(font(13.f));e->setIndents(8, 6);}
+        for (auto* e : {&executable, &home, &pool}) {addAndMakeVisible(*e);e->setFont(font(13.f));e->setIndents(8, 6);}
         executable.setText(text(cfg.executable), false);
         home.setText(text(cfg.home), false);
         home.setTextToShowWhenEmpty("Default catalogue", faint);
+        // Where new tracks' audio comes from.
+        addAndMakeVisible(copies);
+        copies.addItem("The original files", 1);
+        copies.addItem("Copies in the project\xe2\x80\x99s folder"_u, 2);
+        copies.addItem("Copies in the shared pool", 3);
+        const auto where = owner.audioCopies();
+        copies.setSelectedId(where == "project" ? 2 : where == "pool" ? 3 : 1, juce::dontSendNotification);
+        copies.onChange = [this] { resized();repaint(); };
+        pool.setText(text(owner.poolFolder()), false);
+        pool.setTextToShowWhenEmpty("SampleLib\xe2\x80\x99s pool folder"_u, faint);
+        addAndMakeVisible(copyNow);
+        copyNow.setTooltip("Copies every file this project's samplers and audio items use, and points them at the copies (one undo step)");
+        copyNow.onClick = [this] {
+            store();
+            owner.copyProjectAudio(copies.getSelectedId() == 3 ? "pool" : "project");
+            if (auto* box = findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
+        };
         addAndMakeVisible(save);setStyle(save, "primary");
         save.onClick = [this] {
+            store();
             owner.applySettings(executable.getText(), home.getText());
             if (auto* box = findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
         };
-        executable.onReturnKey = home.onReturnKey = [this] { save.triggerClick(); };
-        setSize(380, 196);
+        executable.onReturnKey = home.onReturnKey = pool.onReturnKey = [this] { save.triggerClick(); };
+        setSize(400, 336);
     }
     void paint(juce::Graphics& g) override {
         g.setColour(ink);g.setFont(font(14.f, true));g.drawText("Settings", 16, 12, 200, 20, juce::Justification::centredLeft);
         g.setColour(muted);g.setFont(font(11.5f));
         g.drawText("SampleLib executable", 16, 40, 300, 16, juce::Justification::centredLeft);
         g.drawText("Catalogue home (optional)", 16, 96, 300, 16, juce::Justification::centredLeft);
+        g.drawText("New tracks play", 16, 152, 300, 16, juce::Justification::centredLeft);
+        g.drawText("Shared pool folder (optional)", 16, 208, 300, 16, juce::Justification::centredLeft);
+        g.setColour(faint);
+        g.drawText("Originals are never moved or changed", 16, 264, 260, 16, juce::Justification::centredLeft);
     }
     void resized() override {
         executable.setBounds(16, 58, getWidth() - 32, 30);
         home.setBounds(16, 114, getWidth() - 32, 30);
-        save.setBounds(getWidth() - 96, 156, 80, 28);
+        copies.setBounds(16, 170, getWidth() - 32, 28);
+        pool.setBounds(16, 226, getWidth() - 32, 30);
+        copyNow.setButtonText(copies.getSelectedId() == 3 ? "Copy this project\xe2\x80\x99s audio to the pool"_u : "Copy this project\xe2\x80\x99s audio into it"_u);
+        copyNow.setBounds(16, 292, getWidth() - 128, 28);
+        save.setBounds(getWidth() - 96, 292, 80, 28);
     }
 private:
+    void store() {
+        const int id = copies.getSelectedId();
+        owner.setAudioCopies(id == 2 ? "project" : id == 3 ? "pool" : "original", ss(pool.getText().trim()));
+    }
     Browser& owner;
-    juce::TextEditor executable, home;
-    juce::TextButton save{"Save"};
+    juce::TextEditor executable, home, pool;
+    juce::ComboBox copies;
+    juce::TextButton copyNow, save{"Save"};
 };
 }
 
@@ -149,7 +180,7 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
     config.home = host.setting("home");
 
     // Header
-    for (auto* tab : {&browseTab, &instrumentsTab, &kitsTab, &jamTab, &sliceTab}) {
+    for (auto* tab : {&browseTab, &instrumentsTab, &kitsTab, &jamTab, &sliceTab, &mapTab}) {
         setStyle(*tab, "tab");tab->setRadioGroupId(1);addAndMakeVisible(*tab);
     }
     browseTab.onClick = [this] { changePage(Page::browse); };
@@ -157,6 +188,8 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
     kitsTab.onClick = [this] { changePage(Page::kits); };
     jamTab.onClick = [this] { changePage(Page::jam); };
     sliceTab.onClick = [this] { changePage(Page::slice); };
+    mapTab.onClick = [this] { changePage(Page::map); };
+    mapTab.setTooltip("A sound and the sounds like it, on a map to wander and pick pads from (\xe2\x8c\x98" "6)"_u);
     sliceTab.setTooltip("Cut a loop into a kit, with its rhythm as MIDI (\xe2\x8c\x98" "5)"_u);
     browseTab.setTooltip("Browse samples (⌘1)"_u);instrumentsTab.setTooltip("Sampler patches and multisampled instruments (⌘2)"_u);
     kitsTab.setTooltip("Kit pads (⌘3)"_u);jamTab.setTooltip("Loops that fit together, on pads (⌘4)"_u);
@@ -675,11 +708,8 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
         playingFile = file;
     };
     slicer->onCreate = [this](const Plan& plan, bool tracks) {
-        std::string error;stopPreview();
-        const bool ok = tracks ? host.createKitTracks(plan, error) : host.createInstrument(plan, error);
-        if (ok) setStatus("Created \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d ("_u + juce::String((int)plan.regions.size()) + " pads"
-                          + (plan.pattern.empty() ? juce::String(")") : ", " + juce::String((int)plan.pattern.size()) + "-note pattern at the edit cursor)"));
-        else setStatus(text(error), true);
+        create(plan, tracks, "Created \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d ("_u + juce::String((int)plan.regions.size()) + " pads"
+                                 + (plan.pattern.empty() ? juce::String(")") : ", " + juce::String((int)plan.pattern.size()) + "-note pattern at the edit cursor)"));
     };
     slicer->onLoadPads = [this](std::vector<std::pair<int, Sample>> loaded, const std::string& name) {
         for (auto& p : pads) p.reset();
@@ -716,6 +746,71 @@ Browser::Browser(Host& h, std::function<void()> toggleDock)
         g.drawText(text(s.name), 28, 0, w - 28 - 58, h, juce::Justification::centredLeft, true);
     };
 
+    // Map
+    addChildComponent(mapList);
+    mapList.setModel(&mapListModel);
+    mapList.setRowHeight(30);
+    mapListModel.rows = [this] { return (int)samples.size(); };
+    mapListModel.selected = [this](int row) {
+        if (row >= 0 && row < (int)samples.size()) {mapTrail.clear();mapAround(samples[(size_t)row]);}
+    };
+    mapListModel.paint = [this](juce::Graphics& g, int row, int w, int h, bool on) {
+        if (row < 0 || row >= (int)samples.size()) return;
+        const auto& s = samples[(size_t)row];
+        const bool current = mapView.map() && mapView.map()->seed.sample.id == s.id;
+        if (on || current) g.fillAll(accent.withAlpha(.13f));
+        g.setColour(hairline);g.fillRect(0, h - 1, w, 1);
+        dot(g, 14.f, h / 2.f, soundColour(s.instrument));
+        g.setFont(font(11.f));g.setColour(faint);
+        g.drawText(s.type == "loop" ? bpmLabel(s.bpm) : juce::String(), w - 52, 0, 44, h, juce::Justification::centredRight, true);
+        g.setFont(font(12.5f));g.setColour(s.file.empty() ? faint : ink.withAlpha(.9f));
+        g.drawText(text(s.name), 28, 0, w - 28 - 58, h, juce::Justification::centredLeft, true);
+    };
+    addChildComponent(mapView);
+    mapView.onPlay = [this](const Sample& s) { audition(s);repaint(mapInfoArea); };
+    mapView.onSeed = [this](const Sample& s) { mapAround(s); };
+    mapView.onPicked = [this](std::vector<int> picked) {
+        mapPads.setEnabled(!picked.empty());
+        setStatus(picked.empty() ? juce::String("No sounds along that line: draw closer to them")
+                                 : "Picked " + juce::String((int)picked.size()) + (picked.size() == 1 ? " sound" : " sounds") + " in order  \xc2\xb7  Put on kit pads to use them"_u);
+        repaint(mapInfoArea);
+    };
+    mapView.onMenu = [this](const Sample& s) {
+        juce::PopupMenu menu;
+        const bool local = !s.file.empty();
+        menu.addItem(1, "Hear it", local);
+        menu.addItem(2, "Map the sounds around it", true);
+        menu.addItem(3, "Put on kit pad " + juce::String(selectedPad) + (pads[(size_t)selectedPad] ? " (replacing it)" : ""), local);
+        menu.addItem(4, "Insert on track", local);
+        menu.addItem(5, s.favourite ? "Remove from favourites" : "Add to favourites");
+        menu.showMenuAsync(juce::PopupMenu::Options().withMousePosition(), [safe = juce::Component::SafePointer<Browser>(this), s](int choice) {
+            if (!safe) return;
+            if (choice == 1) safe->audition(s);
+            if (choice == 2) safe->mapAround(s);
+            if (choice == 3) {
+                safe->pads[(size_t)safe->selectedPad] = s;safe->padLocked[(size_t)safe->selectedPad] = true;safe->updatePads();
+                safe->setStatus("Put " + text(s.name) + " on pad " + juce::String(safe->selectedPad));
+            }
+            if (choice == 4) {
+                std::string error;
+                if (safe->host.insertAudio(s.file, error)) safe->setStatus("Inserted " + text(s.name));
+                else safe->setStatus(text(error), true);
+            }
+            if (choice == 5) safe->toggleFavourite(s);
+        });
+    };
+    for (auto* b : {&mapBack, &mapPads}) addChildComponent(*b);
+    setStyle(mapPads, "primary");
+    mapPads.setEnabled(false);
+    mapPads.setTooltip("The sounds you drew across, in order, onto the empty kit pads");
+    mapPads.onClick = [this] { mapToPads(); };
+    mapBack.setTooltip("Back to the sound the map was around before (Backspace)");
+    mapBack.onClick = [this] {
+        if (mapTrail.size() < 2) return;
+        mapTrail.pop_back();
+        mapAround(mapTrail.back(), false);
+    };
+
     worker = std::thread([this] { workerLoop(); });
     schedule(Task::saved, {"saved", "list"});
     setSize(1120, 720);
@@ -727,7 +822,7 @@ Browser::~Browser() {
     stopTimer();
     jamGrid.sampleAt = nullptr;padGrid.sampleAt = nullptr;
     table.setModel(nullptr);candidateList.setModel(nullptr);regionList.setModel(nullptr);kitSampleList.setModel(nullptr);jamList.setModel(nullptr);
-    sliceList.setModel(nullptr);
+    sliceList.setModel(nullptr);mapList.setModel(nullptr);
     host.stop();
     {
         std::lock_guard lock(mutex);
@@ -776,7 +871,10 @@ void Browser::workerLoop() {
             const bool slow = work.task == Task::build || work.task == Task::loadKit || work.task == Task::mapping || work.task == Task::kitFolders
                               || work.task == Task::slice || work.task == Task::similar || work.task == Task::padSimilar;
             auto proc = runProcess(command(work.cfg, work.args), cancel,
-                                   work.task == Task::analyze ? std::chrono::seconds(300) : slow ? std::chrono::seconds(60) : std::chrono::seconds(30));
+                                   work.task == Task::analyze || work.task == Task::copy ? std::chrono::seconds(300)
+                                   : slow ? std::chrono::seconds(60) : std::chrono::seconds(30));
+            // copy exits 2 when some files were missing, and still says what it copied.
+            if (work.task == Task::copy && proc.exitCode == 2 && !proc.output.empty()) proc.exitCode = 0;
             if (proc.exitCode != 0) throw std::runtime_error(proc.error.empty() ? "SampleLib returned an error" : proc.error);
             if (work.task == Task::search) result.samples = parseSamples(proc.output);
             else if (work.task == Task::discover || work.task == Task::kitFolders) result.candidates = parseCandidates(proc.output);
@@ -788,6 +886,8 @@ void Browser::workerLoop() {
             else if (work.task == Task::analyze) result.analysis = parseAnalysis(proc.output);
             else if (work.task == Task::saved) result.saved = parseSaved(proc.output);
             else if (work.task == Task::favourite) result.one = parseSample(proc.output);
+            else if (work.task == Task::copy) result.copies = parseCopies(proc.output);
+            else if (work.task == Task::map) result.soundMap = parseMap(proc.output);
             else result.plan = parsePlan(proc.output, work.name, work.kit);
         } catch (const std::exception& e) {result.error = e.what();}
         std::lock_guard lock(mutex);
@@ -834,6 +934,15 @@ void Browser::handle(Reply& r) {
         if (r.work.task == Task::kitTree) foldersKey.clear();
         if (r.work.task == Task::slice) {slicer->sliceFailed(message.upToFirstOccurrenceOf("\n", false, false));return;}
         if (r.work.task == Task::analyze) analysisStarted = false;
+        if (r.work.task == Task::map) {
+            mapView.setBusy(false);
+            if (!mapView.map()) mapView.setMessage(message.upToFirstOccurrenceOf("\n", false, false));
+        }
+        if (r.work.task == Task::copy) {
+            pendingCopy.reset();
+            setStatus("Copying failed: " + message.upToFirstOccurrenceOf("\n", false, false), true);
+            return;
+        }
         setStatus(message.upToFirstOccurrenceOf("\n", false, false), true);
         repaint();
         return;
@@ -844,7 +953,7 @@ void Browser::handle(Reply& r) {
         refreshJamRows();
         table.deselectAllRows();table.updateContent();table.getVerticalScrollBar().setCurrentRangeStart(0);
         kitSampleList.deselectAllRows();kitSampleList.updateContent();
-        sliceList.updateContent();sliceList.repaint();
+        sliceList.updateContent();sliceList.repaint();mapList.updateContent();mapList.repaint();
         similarity.clear();
         setStatus("Ready");updateSelection();repaint();
         break;
@@ -862,10 +971,7 @@ void Browser::handle(Reply& r) {
         }
         break;
     case Task::build: {
-        std::string error;stopPreview();
-        if (host.createInstrument(*r.plan, error))
-            setStatus("Created \xe2\x80\x9c"_u + text(r.plan->name) + "\xe2\x80\x9d ("_u + juce::String((int)r.plan->regions.size()) + " RS5K instances)");
-        else setStatus(text(error), true);
+        create(*r.plan, false, "Created \xe2\x80\x9c"_u + text(r.plan->name) + "\xe2\x80\x9d ("_u + juce::String((int)r.plan->regions.size()) + " RS5K instances)");
         updateSelection();
         break;
     }
@@ -938,6 +1044,21 @@ void Browser::handle(Reply& r) {
     }
     case Task::saved:
         savedSearches = std::move(r.saved);
+        break;
+    case Task::copy:
+        finishCopy(r.copies);
+        break;
+    case Task::map:
+        if (r.soundMap) {
+            const auto n = r.soundMap->points.size();
+            mapView.setMap(std::move(r.soundMap));
+            mapPads.setEnabled(false);
+            mapBack.setEnabled(mapTrail.size() > 1);
+            mapList.repaint();
+            setStatus(n == 0 ? juce::String("No other analysed sounds near this one") : juce::String((int)n) + " sounds around "
+                      + text(mapView.map()->seed.sample.name) + "  \xc2\xb7  click to hear, double-click to move there, draw across sounds to pick pads"_u);
+            repaint(mapInfoArea);
+        }
         break;
     case Task::favourite:
         if (r.one) {
@@ -1109,6 +1230,37 @@ void Browser::applyPadMatch(const std::string& target) {
     }
     setStatus(jamPad ? "No other similar loop fits the jam's tempo and key" : "No other similar sound on this machine", true);
 }
+void Browser::mapAround(const Sample& s, bool remember) {
+    if (s.id.empty() || s.id.find('#') != std::string::npos) {setStatus("Only catalogued sounds can be mapped", true);return;}
+    if (page != Page::map) changePage(Page::map);
+    if (remember && (mapTrail.empty() || mapTrail.back().id != s.id)) mapTrail.push_back(s);
+    mapView.setBusy(true);
+    schedule(Task::map, {"map", s.id, "--limit", "120"});
+    setStatus("Placing the sounds around " + text(s.name) + "\xe2\x80\xa6"_u);
+}
+void Browser::mapToPads() {
+    const auto& picked = mapView.getPicked();
+    if (!mapView.map() || picked.empty()) return;
+    // Onto the empty pads, from the selected one up; nothing that is there is replaced.
+    int placed = 0, first = -1;
+    int note = selectedPad;
+    for (int i : picked) {
+        const auto& s = mapView.map()->points[(size_t)i].sample;
+        if (s.file.empty()) continue;
+        while (note < 128 && pads[(size_t)note]) ++note;
+        if (note >= 128) break;
+        pads[(size_t)note] = s;padLocked[(size_t)note] = true;
+        if (first < 0) first = note;
+        ++placed;++note;
+    }
+    if (placed == 0) {setStatus("No empty pads from pad " + juce::String(selectedPad) + " up", true);return;}
+    selectedPad = first;
+    bankStart = std::clamp(36 + (int)std::floor((first - 36) / 16.0) * 16, 0, 112);
+    changePage(Page::kits);
+    updatePads();
+    setStatus("Put " + juce::String(placed) + (placed == 1 ? " sound" : " sounds") + " from the map on pads " + juce::String(first) + "\xe2\x80\x93"_u
+              + juce::String(note - 1) + ", locked");
+}
 void Browser::sliceLoop(const Sample& s) {
     if (s.type != "loop" || s.file.empty()) {setStatus("Only loops on this machine can be sliced", true);return;}
     changePage(Page::slice);
@@ -1171,8 +1323,15 @@ void Browser::changePage(Page p) {
     // From Browse, the Slice page opens on the selected loop.
     if (p == Page::slice && page == Page::browse)
         if (auto s = selection(); s && s->type == "loop" && !s->file.empty()) slicer->setLoop(*s);
+    // From another page, the Map opens around the selected sound, unless it already shows a map.
+    if (p == Page::map && page != Page::map && !mapView.map())
+        if (auto s = selection(); s && !s->id.empty() && s->id.find('#') == std::string::npos) {
+            mapTrail.clear();mapTrail.push_back(*s);mapView.setBusy(true);
+            schedule(Task::map, {"map", s->id, "--limit", "120"});
+        }
     page = p;
     sliceTab.setToggleState(p == Page::slice, juce::dontSendNotification);
+    mapTab.setToggleState(p == Page::map, juce::dontSendNotification);
     browseTab.setToggleState(p == Page::browse, juce::dontSendNotification);
     instrumentsTab.setToggleState(p == Page::instruments, juce::dontSendNotification);
     kitsTab.setToggleState(p == Page::kits, juce::dontSendNotification);
@@ -1180,6 +1339,7 @@ void Browser::changePage(Page p) {
     query.setTextToShowWhenEmpty(p == Page::instruments ? "Filter instruments" :
         p == Page::jam ? "Pack or style, e.g. house, or leave empty for anything"_u :
         p == Page::slice ? "Find a loop to slice"_u :
+        p == Page::map ? "Find a sound to map the sounds around"_u :
         "Search samples  \xe2\x80\x94  kick, bass loop, bpm:120..128, key:\"A minor\""_u, faint);
     if (p == Page::kits) requestFolderKits();
     if (foldersShown()) {requestFolders();rebuildFolderRows();}
@@ -1254,6 +1414,10 @@ const Candidate* Browser::selectedCandidate() const {
 }
 std::optional<Sample> Browser::selection() const {
     if (page == Page::slice) return slicer->loop();
+    if (page == Page::map) {
+        if (auto* s = mapView.selectedSample()) return *s;
+        return {};
+    }
     if (page == Page::kits) return pads[(size_t)selectedPad];
     if (page == Page::jam) return jam[(size_t)jamSelected];
     if (page == Page::instruments) {
@@ -1329,8 +1493,102 @@ void Browser::insertSelection() {
     auto s = selection();
     if (page != Page::browse || !s || s->file.empty()) return;
     std::string error;stopPreview();
+    if (audioCopies() != "original") {
+        auto args = copyArgs({s->file}, audioCopies(), error);
+        if (args.empty()) {setStatus(text(error), true);return;}
+        pendingCopy = PendingCopy{PendingCopy::Kind::insert, {}, false, "Inserted a copy of " + text(s->name), s->file};
+        schedule(Task::copy, std::move(args));
+        setStatus("Copying " + text(s->name) + "\xe2\x80\xa6"_u);
+        return;
+    }
     if (host.insertAudio(s->file, error)) setStatus("Inserted " + text(s->name));
     else setStatus(text(error), true);
+}
+void Browser::create(Plan plan, bool tracks, const juce::String& done) {
+    stopPreview();
+    if (audioCopies() == "original") {finishCreate(plan, tracks, done);return;}
+    std::string error;
+    auto args = copyArgs(planFiles(plan), audioCopies(), error);
+    if (args.empty()) {setStatus(text(error), true);return;}
+    const auto count = planFiles(plan).size();
+    pendingCopy = PendingCopy{PendingCopy::Kind::create, std::move(plan), tracks, done, {}};
+    schedule(Task::copy, std::move(args));
+    setStatus("Copying " + juce::String((int)count) + (count == 1 ? " file" : " files") + (audioCopies() == "pool" ? " into the pool" : " into the project")
+              + "\xe2\x80\xa6"_u);
+}
+void Browser::finishCreate(const Plan& plan, bool tracks, const juce::String& done) {
+    std::string error;
+    if (tracks ? host.createKitTracks(plan, error) : host.createInstrument(plan, error)) setStatus(done);
+    else setStatus(text(error), true);
+}
+std::vector<std::string> Browser::copyArgs(const std::vector<std::string>& files, const std::string& where, std::string& error) {
+    if (files.empty()) {error = "There is no audio to copy";return {};}
+    std::vector<std::string> args{"copy"};
+    args.insert(args.end(), files.begin(), files.end());
+    if (where == "pool") {
+        args.push_back("--pool");
+        if (!poolFolder().empty()) {args.push_back("--to");args.push_back(poolFolder());}
+        return args;
+    }
+    const auto folder = host.projectAudioFolder(error);
+    if (folder.empty()) return {};
+    args.push_back("--to");args.push_back(folder);
+    return args;
+}
+void Browser::finishCopy(const std::vector<Copied>& copies) {
+    if (!pendingCopy) return;
+    auto pending = std::move(*pendingCopy);
+    pendingCopy.reset();
+    int fresh = 0, missing = 0;
+    for (auto& c : copies) {fresh += c.status == "copied";missing += c.status == "missing";}
+    const juce::String copied = fresh == 0 ? juce::String() : "  \xc2\xb7  copied "_u + juce::String(fresh) + (fresh == 1 ? " file" : " files");
+    try {
+        switch (pending.kind) {
+        case PendingCopy::Kind::create:
+            relinkPlan(pending.plan, copies);
+            finishCreate(pending.plan, pending.tracks, pending.done + copied);
+            break;
+        case PendingCopy::Kind::insert: {
+            Plan one;one.regions.push_back(Region{pending.file});
+            relinkPlan(one, copies);
+            std::string error;
+            if (host.insertAudio(one.regions[0].path, error)) setStatus(pending.done + copied);
+            else setStatus(text(error), true);
+            break;
+        }
+        case PendingCopy::Kind::project: {
+            std::map<std::string, std::string> map;
+            for (auto& c : copies) if (c.status != "missing") map[c.source] = c.copy;
+            std::string error;
+            const int changed = host.relinkProject(map, error);
+            if (changed < 0) {setStatus(text(error) + " (Undo puts it back)", true);break;}
+            juce::String message = "Copied " + juce::String(fresh) + (fresh == 1 ? " file" : " files") + "; " + juce::String(changed)
+                                   + (changed == 1 ? " sampler or item now uses its copy" : " samplers and items now use their copies");
+            if (missing) message << "  \xc2\xb7  "_u << missing << " missing, left as they were";
+            setStatus(message, missing > 0);
+            break;
+        }
+        }
+    } catch (const std::exception& e) {setStatus(text(e.what()), true);}
+}
+void Browser::setAudioCopies(const std::string& where, const std::string& pool) {
+    host.setting("audioCopies", where);
+    host.setting("poolFolder", pool);
+}
+void Browser::copyProjectAudio(const std::string& where) {
+    if (busy[(size_t)channel(Task::copy)]) {setStatus("Wait for the current copy", true);return;}
+    std::vector<std::string> files;
+    for (auto& f : host.projectAudio()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(f, ec)) files.push_back(f);
+    }
+    if (files.empty()) {setStatus("This project uses no audio files that can be copied");return;}
+    std::string error;
+    auto args = copyArgs(files, where == "pool" ? "pool" : "project", error);
+    if (args.empty()) {setStatus(text(error), true);return;}
+    pendingCopy = PendingCopy{PendingCopy::Kind::project, {}, false, {}, {}};
+    schedule(Task::copy, std::move(args));
+    setStatus("Copying the project\xe2\x80\x99s "_u + juce::String((int)files.size()) + " audio files\xe2\x80\xa6"_u);
 }
 void Browser::buildSelection() {
     auto s = selection();
@@ -1342,12 +1600,9 @@ void Browser::buildSelection() {
 void Browser::createSingle(const Sample& s, bool pitched, std::optional<int> root) {
     try {
         auto plan = makeSingle(s, pitched, root);
-        std::string error;stopPreview();
         const auto played = plan.kit ? juce::String(" on MIDI 60") : ", root " + noteName(plan.regions[0].root) + ", "
                                         + noteName(plan.regions[0].low) + "\xe2\x80\x93"_u + noteName(plan.regions[0].high);
-        if (host.createInstrument(plan, error))
-            setStatus("Created RS5K track \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d"_u + played);
-        else setStatus(text(error), true);
+        create(plan, false, "Created RS5K track \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d"_u + played);
     } catch (const std::exception& e) {setStatus(text(e.what()), true);}
 }
 void Browser::showRootMenu(const Sample& s) {
@@ -1373,11 +1628,8 @@ void Browser::buildCandidate() {
     if (busy[2]) {setStatus("Wait for the current request", true);return;}
     if (c->samples.empty() || c->available != (int)c->samples.size()) {setStatus("Some of this instrument's samples are offline", true);return;}
     if (mapping && mappingFor == c->id) {
-        std::string error;stopPreview();
         auto plan = *mapping;
-        if (host.createInstrument(plan, error))
-            setStatus("Created \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d ("_u + juce::String((int)plan.regions.size()) + " RS5K instances)");
-        else setStatus(text(error), true);
+        create(plan, false, "Created \xe2\x80\x9c"_u + text(plan.name) + "\xe2\x80\x9d ("_u + juce::String((int)plan.regions.size()) + " RS5K instances)");
         return;
     }
     schedule(Task::build, {"instrument", "build", "--candidate", c->id, "--dry-run"}, c->name, c->id, c->layout == "pads");
@@ -1902,11 +2154,8 @@ void Browser::createKitNow() {
         auto name = ss(kitName.getText().trim());
         auto plan = makeKit(slots, name.empty() ? "SampleLib kit" : name);
         const bool tracks = host.setting("kitExport") == "tracks";
-        std::string error;stopPreview();
-        if (tracks ? host.createKitTracks(plan, error) : host.createInstrument(plan, error))
-            setStatus((tracks ? "Created folder \xe2\x80\x9c"_u : "Created kit track \xe2\x80\x9c"_u) + text(plan.name) + "\xe2\x80\x9d with "_u
-                      + juce::String((int)slots.size()) + (tracks ? " pad tracks" : " pads"));
-        else setStatus(text(error), true);
+        create(plan, tracks, (tracks ? "Created folder \xe2\x80\x9c"_u : "Created kit track \xe2\x80\x9c"_u) + text(plan.name) + "\xe2\x80\x9d with "_u
+                                 + juce::String((int)slots.size()) + (tracks ? " pad tracks" : " pads"));
     } catch (const std::exception& e) {setStatus(text(e.what()), true);}
 }
 void Browser::showExportMenu() {
@@ -2200,10 +2449,8 @@ void Browser::createJamTrack() {
         if (mid > 0) name << " " << mid << " BPM";
         if (!jamPool.key.empty()) name << " " << text(jamPool.key);
         auto plan = makeKit(slots, ss(name), true);
-        std::string error;stopPreview();
-        if (host.createInstrument(plan, error))
-            setStatus("Created jam track \xe2\x80\x9c"_u + name + "\xe2\x80\x9d \xe2\x80\x94 "_u + noteName(jamFirstNote) + "\xe2\x80\x93"_u + noteName(jamFirstNote + jamSlots - 1));
-        else setStatus(text(error), true);
+        create(plan, false, "Created jam track \xe2\x80\x9c"_u + name + "\xe2\x80\x9d \xe2\x80\x94 "_u + noteName(jamFirstNote) + "\xe2\x80\x93"_u
+                                + noteName(jamFirstNote + jamSlots - 1));
     } catch (const std::exception& e) {setStatus(text(e.what()), true);}
 }
 
@@ -2321,6 +2568,7 @@ void Browser::cellClicked(int row, int, const juce::MouseEvent& e) {
     menu.addSeparator();
     menu.addItem(6, "Find similar sounds (S)");
     menu.addItem(7, "Slice into a kit\xe2\x80\xa6"_u, local && s.type == "loop");
+    menu.addItem(9, "Map the sounds around it (M)");
     menu.addItem(8, s.favourite ? "Remove from favourites (F)" : "Add to favourites (F)");
     menu.addSeparator();
     menu.addItem(5, "Reveal in Finder", local);
@@ -2334,6 +2582,7 @@ void Browser::cellClicked(int row, int, const juce::MouseEvent& e) {
         if (choice == 6) safe->findSimilar(s);
         if (choice == 7) safe->sliceLoop(s);
         if (choice == 8) safe->toggleFavourite(s);
+        if (choice == 9) {safe->mapTrail.clear();safe->mapAround(s);}
     });
 }
 juce::var Browser::getDragSourceDescription(const juce::SparseSet<int>& rows) {
@@ -2370,12 +2619,28 @@ bool Browser::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress('3', cmd, 0)) {changePage(Page::kits);return true;}
     if (key == juce::KeyPress('4', cmd, 0)) {changePage(Page::jam);return true;}
     if (key == juce::KeyPress('5', cmd, 0)) {changePage(Page::slice);return true;}
+    if (key == juce::KeyPress('6', cmd, 0)) {changePage(Page::map);return true;}
+    if (page == Page::map && mapView.map()) {
+        // Arrows step to the nearest sound that way; Return moves the map there; Backspace goes back.
+        const int code = key.getKeyCode();
+        if (code == juce::KeyPress::leftKey) {mapView.step(-1, 0);return true;}
+        if (code == juce::KeyPress::rightKey) {mapView.step(1, 0);return true;}
+        if (code == juce::KeyPress::upKey) {mapView.step(0, -1);return true;}
+        if (code == juce::KeyPress::downKey) {mapView.step(0, 1);return true;}
+        if (key == juce::KeyPress::returnKey) {if (auto* s = mapView.selectedSample()) mapAround(*s);return true;}
+        if (key == juce::KeyPress::backspaceKey) {mapBack.triggerClick();return true;}
+        if (key.getTextCharacter() == 'p' || key.getTextCharacter() == 'P') {mapToPads();return true;}
+    }
     if (page == Page::slice && slicer->handleKey(key)) return true;
     if (key == juce::KeyPress::escapeKey) {stopPreview();return true;}
     if (key == juce::KeyPress::spaceKey) {togglePreview();return true;}
     if (page == Page::browse) {
         if (key == juce::KeyPress::returnKey) {insertSelection();return true;}
         if (key.getTextCharacter() == 'p' || key.getTextCharacter() == 'P') {addPadButton.triggerClick();return true;}
+        if (key.getTextCharacter() == 'm' || key.getTextCharacter() == 'M') {
+            if (auto s = selection()) {mapTrail.clear();mapAround(*s);}
+            return true;
+        }
         if (auto letter = juce::CharacterFunctions::toLowerCase(key.getTextCharacter()); letter == 's' || letter == 'f') {
             if (auto s = selection()) letter == 's' ? findSimilar(*s) : toggleFavourite(*s);
             return true;
@@ -2446,7 +2711,8 @@ void Browser::resized() {
         dockButton.setBounds(h.removeFromRight(30));
         h.removeFromLeft(thin ? 22 : 104);
         const int kitsWidth = 48, browseWidth = thin ? 66 : 74, instrumentsWidth = thin ? 92 : 104,
-                  jamWidth = 48, sliceWidth = 54, tabsWidth = browseWidth + instrumentsWidth + kitsWidth + jamWidth + sliceWidth + 6;
+                  jamWidth = 48, sliceWidth = 54, mapWidth = 52,
+                  tabsWidth = browseWidth + instrumentsWidth + kitsWidth + jamWidth + sliceWidth + mapWidth + 6;
         tabsArea = h.removeFromLeft(tabsWidth).withSizeKeepingCentre(tabsWidth, 32);
         auto t = tabsArea.reduced(3);
         browseTab.setBounds(t.removeFromLeft(browseWidth));
@@ -2454,11 +2720,12 @@ void Browser::resized() {
         kitsTab.setBounds(t.removeFromLeft(kitsWidth));
         jamTab.setBounds(t.removeFromLeft(jamWidth));
         sliceTab.setBounds(t.removeFromLeft(sliceWidth));
+        mapTab.setBounds(t.removeFromLeft(mapWidth));
     }
     statusArea = area.removeFromBottom(26);
 
     const bool browse = page == Page::browse, instruments = page == Page::instruments, kits = page == Page::kits, jamPage = page == Page::jam,
-               slicePage = page == Page::slice;
+               slicePage = page == Page::slice, mapPage = page == Page::map;
     for (juce::Component* c : {(juce::Component*)&table, (juce::Component*)&waveform, (juce::Component*)&playButton,
                                (juce::Component*)&loopToggle, (juce::Component*)&autoToggle, (juce::Component*)&volume,
                                (juce::Component*)&addPadButton, (juce::Component*)&buildButton, (juce::Component*)&insertButton,
@@ -2469,6 +2736,9 @@ void Browser::resized() {
     similarChip.setVisible(browse && similarTo.has_value());
     slicer->setVisible(slicePage);
     sliceList.setVisible(false);
+    for (juce::Component* c : {(juce::Component*)&mapView, (juce::Component*)&mapBack, (juce::Component*)&mapPads}) c->setVisible(mapPage);
+    mapList.setVisible(false);
+    mapInfoArea = {};
     for (juce::Component* c : {(juce::Component*)&candidateList, (juce::Component*)&regionList, (juce::Component*)&keyMap,
                                (juce::Component*)&gmSwitch, (juce::Component*)&loadPadsButton, (juce::Component*)&buildInstrumentButton})
         c->setVisible(instruments);
@@ -2786,7 +3056,25 @@ void Browser::resized() {
         query.setVisible(sidebar);
         slicer->setBounds(area.reduced(thin ? 10 : 18, 14));
     }
-    if (!kits && !slicePage) query.setVisible(!(browse && similarTo));
+    if (mapPage) {
+        const bool sidebar = getWidth() >= 820;
+        if (sidebar) {
+            auto column = area.removeFromLeft(300);
+            query.setBounds(column.removeFromTop(56).reduced(12, 10).withTrimmedLeft(2));
+            sidebarHintArea = column.removeFromTop(24).withTrimmedLeft(16).withTrimmedRight(10);
+            mapList.setBounds(column);
+            mapList.setVisible(true);
+        }
+        query.setVisible(sidebar);
+        auto main = area.reduced(thin ? 10 : 18, 14);
+        auto footer = main.removeFromBottom(32);
+        mapPads.setBounds(footer.removeFromRight(150));footer.removeFromRight(8);
+        mapBack.setBounds(footer.removeFromRight(72));footer.removeFromRight(12);
+        mapInfoArea = footer;
+        main.removeFromBottom(10);
+        mapView.setBounds(main);
+    }
+    if (!kits && !slicePage && !mapPage) query.setVisible(!(browse && similarTo));
     const bool tags = query.isVisible() && page != Page::instruments;
     tagButton.setVisible(tags);
     if (tags) {
@@ -2828,6 +3116,7 @@ void Browser::paint(juce::Graphics& g) {
             juce::String hints = page == Page::browse ? "Space preview    \xe2\x86\xa9 insert    P add to pad    S similar    F favourite"_u
                                : page == Page::kits   ? "Arrows select    Space preview    R reroll    S similar    L lock"
                                : page == Page::jam    ? "G generate    Space preview    R reroll    S similar    L lock"
+                               : page == Page::map    ? "Click to hear    Double-click or \xe2\x86\xa9 to move there    Draw across sounds to pick pads    Arrows step    \xe2\x8c\xab back"_u
                                : page == Page::slice  ? "Right-click a slice for its pad    Drag its end tab to stop it short    Scroll to zoom    Drag a line to move it    Double-click adds    \xe2\x8c\xa5-click removes"_u
                                                       : "Space preview    \xe2\x86\xa9 build"_u;
             const int hw = juce::GlyphArrangement::getStringWidthInt(font(11.f), hints);
@@ -3033,6 +3322,42 @@ void Browser::paint(juce::Graphics& g) {
             g.drawText("New track \xc2\xb7 one RS5K per loop on "_u + noteName(jamFirstNote) + "\xe2\x80\x93"_u + noteName(jamFirstNote + jamSlots - 1)
                            + " \xc2\xb7 original speed \xc2\xb7 one undo step"_u,
                        jamFooterArea, juce::Justification::centredLeft, true);
+        }
+    }
+    if (page == Page::map) {
+        if (mapList.isVisible()) {
+            g.setColour(hairline);
+            g.fillRect(mapList.getRight(), headerArea.getBottom(), 1, statusArea.getY() - headerArea.getBottom());
+            g.fillRect(mapList.getX(), mapList.getY() - 1, mapList.getWidth(), 1);
+            g.setColour(faint);g.setFont(font(11.f));
+            const int n = (int)samples.size();
+            g.drawText(busy[0] ? "Searching\xe2\x80\xa6"_u : n == 0 ? juce::String("No sounds match") : juce::String(n) + (n == 1 ? " sound" : " sounds") + " \xc2\xb7 choose one to map around"_u,
+                       sidebarHintArea, juce::Justification::centredLeft, true);
+        }
+        if (!mapInfoArea.isEmpty() && mapView.map()) {
+            // Where the map is, and the colours of the sounds on it.
+            const auto& m = *mapView.map();
+            auto info = mapInfoArea;
+            g.setFont(font(12.f, true));g.setColour(ink);
+            const auto seed = text(m.seed.sample.name);
+            const int w = std::min(info.getWidth() / 2, juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), seed) + 14);
+            g.drawText(seed, info.removeFromLeft(w), juce::Justification::centredLeft, true);
+            std::map<std::string, int> sounds;
+            for (auto& p : m.points) sounds[p.sample.instrument]++;
+            std::vector<std::pair<int, std::string>> order;
+            for (auto& [sound, n] : sounds) order.emplace_back(-n, sound);
+            std::sort(order.begin(), order.end());
+            g.setFont(font(11.5f));
+            int x = info.getX() + 8;
+            for (auto& [n, sound] : order) {
+                const auto label = (sound.empty() ? juce::String("Other") : soundLabel(sound)) + " " + juce::String(-n);
+                const int lw = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), label) + 14;
+                if (x + lw > info.getRight()) break;
+                g.setColour(soundColour(sound) == faint ? muted : soundColour(sound));
+                g.fillEllipse((float)x, info.getCentreY() - 3.5f, 7.f, 7.f);
+                g.setColour(muted);g.drawText(label, x + 11, info.getY(), lw, info.getHeight(), juce::Justification::centredLeft);
+                x += lw + 10;
+            }
         }
     }
     if (page == Page::slice && sliceList.isVisible()) {
