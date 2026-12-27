@@ -3,8 +3,12 @@
 
 namespace sl::ui {
 using namespace colour;
+// Funnel Sans (OFL), when installed; otherwise the system font. Its lowercase is shorter than
+// the system font's at the same height, so it is scaled to keep the layout's text sizes.
 juce::Font font(float height, bool bold) {
-    return juce::Font(juce::FontOptions(height, bold ? juce::Font::bold : juce::Font::plain));
+    static const bool funnel = juce::Font::findAllTypefaceNames().contains("Funnel Sans");
+    if (!funnel) return juce::Font(juce::FontOptions(height, bold ? juce::Font::bold : juce::Font::plain));
+    return juce::Font(juce::FontOptions("Funnel Sans", bold ? "SemiBold" : "Regular", height * 1.09f));
 }
 juce::String text(const std::string& s) { return juce::String::fromUTF8(s.c_str()); }
 juce::String noteName(int n) {
