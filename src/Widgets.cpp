@@ -725,7 +725,7 @@ void KeyMap::paint(juce::Graphics& g) {
         if (isBlack(n)) {blacks.push_back({n, x});continue;}
         auto key = juce::Rectangle<float>(x, area.getY(), kw - 1.f, area.getHeight());
         const auto c = colourOf(n);
-        g.setColour(c ? *c : juce::Colour(0xffd9dde3));
+        g.setColour(c ? *c : pianoWhite);
         g.fillRoundedRectangle(key.withTrimmedTop(-4), 3.5f);
         if (n >= highlight.first && n <= highlight.second) {
             g.setColour(accentInk);g.fillRoundedRectangle(key.withTop(key.getBottom() - 6).reduced(2.f, 1.f), 2.f);
@@ -746,7 +746,7 @@ void KeyMap::paint(juce::Graphics& g) {
         auto key = juce::Rectangle<float>(left - kw * .32f, area.getY(), kw * .62f, area.getHeight() * .6f);
         const auto c = colourOf(n);
         g.setColour(bg);g.fillRoundedRectangle(key.expanded(1.f, 0), 3.f);
-        g.setColour(c ? c->darker(.15f) : juce::Colour(0xff1e2129));
+        g.setColour(c ? c->darker(.15f) : pianoBlack);
         g.fillRoundedRectangle(key.withTrimmedTop(-4).reduced(.5f, 0), 2.5f);
         if (n >= highlight.first && n <= highlight.second) {
             g.setColour(ink);g.fillRoundedRectangle(key.withTop(key.getBottom() - 5).reduced(2.f, 1.f), 1.5f);

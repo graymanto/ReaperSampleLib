@@ -9,9 +9,12 @@ namespace sl::ui {
 // UTF-8 string literal: plain const char* literals are read as ASCII/Latin-1 by juce::String.
 inline juce::String operator""_u(const char* s, size_t n) { return juce::String::fromUTF8(s, (int)n); }
 namespace colour {
-inline const juce::Colour bg{0xff15171e}, panel{0xff1c2029}, raised{0xff252a35}, well{0xff191c24},
-    line{0xff343b48}, hairline{0xff232731}, muted{0xff9ca7b8}, faint{0xff7f8896}, ink{0xffe5eaf2},
-    accent{0xff62e6cf}, accentInk{0xff0c2a25}, warn{0xffe3c46a}, error{0xffef9a8a};
+// Close to the CurveSuite Dark REAPER theme (../reaperthemes/palette.json), not bound to it:
+// plugins may tweak these, they only need to feel cohesive with the theme.
+inline const juce::Colour bg{0xff15171e}, panel{0xff1c2029}, raised{0xff252b36}, well{0xff191d25},
+    line{0xff394351}, hairline{0xff232831}, muted{0xffa5afbf}, faint{0xff778496}, ink{0xffdee3eb},
+    accent{0xff62e6cf}, accentInk{0xff0c2a25}, warn{0xffe8bd69}, error{0xfff16d83},
+    pianoWhite{0xffc3cad3}, pianoBlack{0xff181b21};
 }
 juce::Font font(float height, bool bold = false);
 juce::String text(const std::string&);
